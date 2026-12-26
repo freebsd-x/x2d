@@ -38,6 +38,8 @@ p.stroke(heart, Color{0.4f, 0, 0.1f}, {.width = 3, .join = Join::Round});
 `xkit/painter.h` keeps the same names in `fbx::xkit` for apps written before x2d was a
 library of its own.
 
+The guide is [`docs/GUIDE.md`](docs/GUIDE.md).
+
 Tests: `tests/unit/painter_test.cc` (`meson test "x2d Painter"`).
 
 MIT licence.
