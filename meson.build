@@ -2,7 +2,7 @@
 # Included via subdir('sdk/x2d') from the root meson.build, after sdk/xrender (it stands on
 # the rasteriser and the fonts) and before sdk/xkit (whose CanvasWidget shows it).
 # Exports:
-#   libx2d   — static_library target; libfbx-ui takes it whole, as it does libxkit
+#   libx2d, libx2d_gpu — static_library targets; libfbx-ui takes them whole, as it does libxkit
 #   x2d_dep  — for programs without the toolkit: libx2d and xrender_dep
 #   x2d_gpu_dep — that, and drawing by the graphics card
 
@@ -16,9 +16,9 @@ libx2d = static_library('x2d',
 
 x2d_dep = declare_dependency(link_with : libx2d, include_directories : x2d_inc, dependencies : [xrender_dep, xraster_dep])
 
-# The same drawings by the graphics card (x2d/gpu.h), on Vulkan. A library of its own for
-# now: nothing in libfbx-ui uses it yet. Its shaders go into it: an app in the sandbox opens
-# no files.
+# The same drawings by the graphics card (x2d/gpu.h), on Vulkan. A library of its own, so
+# that a tool that only wants the processor's drawing needn't have Vulkan. Its shaders go
+# into it: an app in the sandbox opens no files.
 x2d_shaders = []
 foreach s : ['draw.vert', 'draw.frag']
   x2d_shaders += custom_target('x2d_' + s.underscorify(),
