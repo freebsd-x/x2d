@@ -20,6 +20,7 @@
 #include <string_view>
 #include <vector>
 
+#include "x2d/drawing.h"
 #include "xrender/raster.h"
 
 namespace fbx::x2d {
@@ -128,6 +129,9 @@ class Painter {
 public:
     // `scale`: canvas pixels to one unit of what's drawn (the display's scale).
     explicit Painter(raster::Canvas& canvas, float scale = 1);
+    // The same, kept as a Drawing instead of made into pixels at once: for the graphics
+    // card (x2d/gpu.h), or to play later. Every call does what it does on a canvas.
+    explicit Painter(Drawing& drawing, float scale = 1);
     ~Painter();
     Painter(const Painter&) = delete;
     Painter& operator=(const Painter&) = delete;
@@ -165,6 +169,7 @@ private:
     struct State {
         raster::Matrix ctm;
         std::shared_ptr<const raster::Canvas> mask;   // coverage of the clip (null: all)
+        uint32_t clips = 0;                           // how many a Drawing has been told of
     };
     struct Layer {
         std::unique_ptr<raster::Canvas> canvas;
@@ -173,8 +178,15 @@ private:
     [[nodiscard]] raster::Canvas& target() noexcept;
     void paint(const raster::Contours& device, bool even_odd, const Brush& brush);
     void narrow(const raster::Contours& device, bool even_odd);
+    // What every call comes down to, in the picture's pixels.
+    void fillWith(const raster::Contours& device, bool even_odd, const raster::Paint& paint);
+    void patternWith(const raster::Contours& device, bool even_odd, const raster::Raster& picture, const raster::Matrix& tile);
+    void imageWith(const raster::Raster& picture, const raster::Matrix& to, float opacity, const raster::Color* tint);
+    friend class Drawing;
 
-    raster::Canvas& canvas_;
+    raster::Canvas* canvas_ = nullptr;   // drawn on, or
+    Drawing* drawing_ = nullptr;         // kept in
+    uint32_t width_ = 0, height_ = 0;
     std::vector<State> states_;
     std::vector<Layer> layers_;
 };

@@ -221,18 +221,26 @@ Brush Brush::pattern(std::shared_ptr<const raster::Raster> picture, float x, flo
 
 // ── Painter ──
 
-Painter::Painter(Canvas& canvas, float scale) : canvas_(canvas) {
+Painter::Painter(Canvas& canvas, float scale) : canvas_(&canvas), width_(canvas.width()), height_(canvas.height()) {
+    states_.push_back({Matrix::scaling(scale, scale), nullptr});
+}
+Painter::Painter(Drawing& drawing, float scale) : drawing_(&drawing), width_(drawing.width()), height_(drawing.height()) {
     states_.push_back({Matrix::scaling(scale, scale), nullptr});
 }
 Painter::~Painter() {
     while (!layers_.empty()) endLayer();
+    // (A Drawing is left unclipped, for whoever draws on it next.)
+    if (drawing_ && states_.back().clips) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Unclip, .count = states_.back().clips});
 }
 
-Canvas& Painter::target() noexcept { return layers_.empty() ? canvas_ : *layers_.back().canvas; }
+Canvas& Painter::target() noexcept { return layers_.empty() ? *canvas_ : *layers_.back().canvas; }
 
 void Painter::save() { states_.push_back(states_.back()); }
 void Painter::restore() {
-    if (states_.size() > 1) states_.pop_back();
+    if (states_.size() < 2) return;
+    const uint32_t had = states_.back().clips;
+    states_.pop_back();
+    if (drawing_ && had > states_.back().clips) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Unclip, .count = had - states_.back().clips});
 }
 void Painter::translate(float x, float y) { states_.back().ctm = states_.back().ctm.after(Matrix::translate(x, y)); }
 void Painter::rotate(float radians) {
@@ -242,7 +250,12 @@ void Painter::rotate(float radians) {
 void Painter::scale(float x, float y) { states_.back().ctm = states_.back().ctm.after(Matrix::scaling(x, y)); }
 
 void Painter::narrow(const Contours& device, bool even_odd) {
-    Canvas cover = Canvas::coverage(canvas_.width(), canvas_.height(), device, even_odd);
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Clip, .even_odd = even_odd, .contours = device});
+        ++states_.back().clips;
+        return;
+    }
+    Canvas cover = Canvas::coverage(width_, height_, device, even_odd);
     if (states_.back().mask) cover.keepWhere(*states_.back().mask, true);
     states_.back().mask = std::make_shared<const Canvas>(std::move(cover));
 }
@@ -256,10 +269,20 @@ void Painter::clip(const Path& path, bool even_odd) {
 void Painter::clipRect(float x, float y, float w, float h) { clip(Path().rect(x, y, w, h)); }
 
 void Painter::beginLayer(float opacity) {
-    layers_.push_back({std::make_unique<Canvas>(canvas_.width(), canvas_.height()), std::clamp(opacity, 0.0f, 1.0f)});
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::BeginLayer, .opacity = std::clamp(opacity, 0.0f, 1.0f)});
+        layers_.push_back({nullptr, 1});
+        return;
+    }
+    layers_.push_back({std::make_unique<Canvas>(canvas_->width(), canvas_->height()), std::clamp(opacity, 0.0f, 1.0f)});
 }
 void Painter::endLayer() {
     if (layers_.empty()) return;
+    if (drawing_) {
+        layers_.pop_back();
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::EndLayer});
+        return;
+    }
     Layer top = std::move(layers_.back());
     layers_.pop_back();
     // (What's in it was clipped as it was drawn.)
@@ -277,19 +300,30 @@ void Painter::paint(const Contours& device, bool even_odd, const Brush& brush) {
         paint.gradient = std::move(g);
     }
     if (!brush.picture_) {
-        if (!st.mask) {
-            target().fill(device, even_odd, paint);
-            return;
-        }
-        Canvas drawn(canvas_.width(), canvas_.height());
-        drawn.fill(device, even_odd, paint);
-        target().composite(drawn, 1.0f, st.mask.get());
+        if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Fill, .even_odd = even_odd, .contours = device, .paint = std::move(paint)});
+        else fillWith(device, even_odd, paint);
         return;
     }
     // A pattern: the picture laid side by side under the shape, kept where the shape is.
-    const raster::Raster& pic = *brush.picture_;
-    if (pic.empty() || !(brush.psize_ > 0)) return;
+    if (brush.picture_->empty() || !(brush.psize_ > 0)) return;
     const Matrix tile = st.ctm.after(Matrix::translate(brush.px_, brush.py_).after(Matrix::scaling(brush.psize_, brush.psize_)));
+    if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Pattern, .even_odd = even_odd, .contours = device, .picture = brush.picture_, .matrix = tile});
+    else patternWith(device, even_odd, *brush.picture_, tile);
+}
+
+void Painter::fillWith(const Contours& device, bool even_odd, const raster::Paint& paint) {
+    const State& st = states_.back();
+    if (!st.mask) {
+        target().fill(device, even_odd, paint);
+        return;
+    }
+    Canvas drawn(width_, height_);
+    drawn.fill(device, even_odd, paint);
+    target().composite(drawn, 1.0f, st.mask.get());
+}
+
+void Painter::patternWith(const Contours& device, bool even_odd, const raster::Raster& pic, const Matrix& tile) {
+    const State& st = states_.back();
     const auto back = tile.inverse();
     if (!back) return;
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;   // the shape, in the picture's pixels
@@ -302,11 +336,11 @@ void Painter::paint(const Contours& device, bool even_odd, const Brush& brush) {
     const int i0 = static_cast<int>(std::floor(x0 / pw)), i1 = static_cast<int>(std::floor(x1 / pw));
     const int j0 = static_cast<int>(std::floor(y0 / ph)), j1 = static_cast<int>(std::floor(y1 / ph));
     if (static_cast<int64_t>(i1 - i0 + 1) * (j1 - j0 + 1) > 10000) return;   // (a picture far too small for the shape)
-    Canvas drawn(canvas_.width(), canvas_.height());
+    Canvas drawn(width_, height_);
     for (int j = j0; j <= j1; ++j)
         for (int i = i0; i <= i1; ++i)
             drawn.drawRaster(pic, tile.after(Matrix::translate(static_cast<float>(i) * pw, static_cast<float>(j) * ph)));
-    Canvas cover = Canvas::coverage(canvas_.width(), canvas_.height(), device, even_odd);
+    Canvas cover = Canvas::coverage(width_, height_, device, even_odd);
     if (st.mask) cover.keepWhere(*st.mask, true);
     target().composite(drawn, 1.0f, &cover);
 }
@@ -343,15 +377,55 @@ void Painter::drawImage(const raster::Raster& picture, float x, float y, float w
     const State& st = states_.back();
     const Matrix to = st.ctm.after(Matrix::translate(x, y).after(
         Matrix::scaling(w / static_cast<float>(picture.width), h / static_cast<float>(picture.height))));
-    if (!st.mask) {
-        target().drawRaster(picture, to, opacity);
+    if (drawing_) {   // (kept: a copy of the picture, which isn't ours to hold)
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::make_shared<const raster::Raster>(picture), .matrix = to, .opacity = opacity});
         return;
     }
-    Canvas drawn(canvas_.width(), canvas_.height());
-    drawn.drawRaster(picture, to, opacity);
+    imageWith(picture, to, opacity, nullptr);
+}
+
+void Painter::imageWith(const raster::Raster& picture, const Matrix& to, float opacity, const raster::Color* tint) {
+    const State& st = states_.back();
+    if (!st.mask) {
+        target().drawRaster(picture, to, opacity, tint);
+        return;
+    }
+    Canvas drawn(width_, height_);
+    drawn.drawRaster(picture, to, opacity, tint);
     target().composite(drawn, 1.0f, st.mask.get());
 }
 
-void Painter::clear() { target().clearRect(0, 0, static_cast<int>(canvas_.width()), static_cast<int>(canvas_.height())); }
+void Painter::clear() {
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Clear});
+        return;
+    }
+    target().clearRect(0, 0, static_cast<int>(width_), static_cast<int>(height_));
+}
+
+// ── a drawing, by the processor ──
+
+void Drawing::play(Canvas& canvas) const {
+    Painter p(canvas, 1);
+    for (const Op& op : ops_) switch (op.kind) {
+        case Op::Kind::Fill: p.fillWith(op.contours, op.even_odd, op.paint); break;
+        case Op::Kind::Pattern:
+            if (op.picture) p.patternWith(op.contours, op.even_odd, *op.picture, op.matrix);
+            break;
+        case Op::Kind::Image:
+            if (op.picture) p.imageWith(*op.picture, op.matrix, op.opacity, op.tint ? &*op.tint : nullptr);
+            break;
+        case Op::Kind::Clip:
+            p.states_.push_back(p.states_.back());
+            p.narrow(op.contours, op.even_odd);
+            break;
+        case Op::Kind::Unclip:
+            for (uint32_t i = 0; i < op.count && p.states_.size() > 1; ++i) p.states_.pop_back();
+            break;
+        case Op::Kind::BeginLayer: p.beginLayer(op.opacity); break;
+        case Op::Kind::EndLayer: p.endLayer(); break;
+        case Op::Kind::Clear: p.clear(); break;
+    }
+}
 
 }  // namespace fbx::x2d

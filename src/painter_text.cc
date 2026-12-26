@@ -153,17 +153,15 @@ void Painter::drawText(std::string_view text, float x, float y, float size, Colo
     const State& st = states_.back();
     // Drawn at the pixels it will have, so it's as sharp as the widgets' text beside it.
     const float scale = std::clamp(st.ctm.scale(), 0.05f, 16.0f);
-    const auto m = textMask(text, size, weight, scale, true);
+    auto m = textMask(text, size, weight, scale, true);
     if (!m || m->mask.empty()) return;
     const raster::Color tint = toRaster({color.r, color.g, color.b, 1.0f});
     const raster::Matrix to = st.ctm.after(raster::Matrix::translate(x, y - m->ascent).after(raster::Matrix::scaling(1 / scale, 1 / scale)));
-    if (!st.mask) {
-        target().drawRaster(m->mask, to, color.a, &tint);
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::make_shared<const raster::Raster>(std::move(m->mask)), .matrix = to, .opacity = color.a, .tint = tint});
         return;
     }
-    raster::Canvas drawn(canvas_.width(), canvas_.height());
-    drawn.drawRaster(m->mask, to, color.a, &tint);
-    target().composite(drawn, 1.0f, st.mask.get());
+    imageWith(m->mask, to, color.a, &tint);
 }
 
 }  // namespace fbx::x2d

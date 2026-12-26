@@ -204,3 +204,98 @@ TEST(Painter, CurvesArcsAndRoundedCorners) {
     EXPECT_TRUE(at(c, 30, 6).r == 255);
     EXPECT_TRUE(at(c, 12, 12).a == 255);
 }
+
+// ── a Drawing: what was drawn, kept ──
+
+namespace {
+// Something of everything a Painter does.
+void everything(Painter& p) {
+    p.fillRect(0, 0, 200, 150, Color{0.95f, 0.95f, 0.9f, 1});
+    p.save();
+    p.translate(100, 75);
+    p.rotate(0.4f);
+    p.fill(Path().roundedRect(-60, -30, 120, 60, 12), Brush::linear(-60, 0, 60, 0, {{0, red}, {1, blue}}));
+    p.stroke(Path().circle(0, 0, 40), green, {.width = 5, .dashes = {9, 4}});
+    p.restore();
+    p.save();
+    p.clip(Path().circle(50, 50, 35));
+    p.save();
+    p.clipRect(30, 0, 100, 60);
+    p.fillRect(0, 0, 200, 150, Brush::radial(50, 50, 35, {{0, Color{1, 1, 0, 1}}, {1, Color{1, 0, 0, 0.2f}}}));
+    p.restore();
+    p.stroke(Path().moveTo(0, 80).lineTo(100, 60), blue, {.width = 6, .cap = Cap::Round});
+    p.restore();
+    p.beginLayer(0.5f);
+    p.fill(Path().rect(120, 90, 50, 40).rect(130, 100, 30, 20), red, true);
+    p.fillRect(150, 80, 40, 40, red);
+    p.endLayer();
+    auto tile = std::make_shared<Raster>();
+    tile->width = tile->height = 2;
+    tile->rgba = {255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255};
+    p.fill(Path().circle(160, 40, 25), Brush::pattern(tile, 0, 0, 4));
+    p.drawImage(*tile, 5, 110, 30, 30, 0.8f);
+    p.drawText("x2d", 60, 140, 16, Color{0, 0, 0, 1});
+}
+}  // namespace
+
+TEST(Drawing, PlaysBackJustAsItWasDrawn) {
+    Canvas straight(200, 150);
+    {
+        Painter p(straight, 1);
+        everything(p);
+    }
+    Drawing kept(200, 150);
+    {
+        Painter p(kept, 1);
+        everything(p);
+    }
+    EXPECT_GT(kept.ops().size(), 10u);
+    Canvas played(200, 150);
+    kept.play(played);
+    EXPECT_EQ(straight.toRaster().rgba, played.toRaster().rgba);
+    // And again, over what's there; and at a display's scale.
+    Canvas s2(300, 225), p2(300, 225);
+    Drawing k2(300, 225);
+    for (int twice = 0; twice < 2; ++twice) {
+        Painter a(s2, 1.5f);
+        everything(a);
+        k2.clear();
+        Painter b(k2, 1.5f);
+        everything(b);
+        b.clipRect(0, 0, 10, 10);   // left clipped: undone as the painter goes
+        (void)b;
+    }
+    // (the second painter above is still alive in the loop's body: play after it's gone)
+    k2.play(p2);
+    k2.play(p2);
+    EXPECT_EQ(s2.toRaster().rgba, p2.toRaster().rgba);
+}
+
+TEST(Drawing, ClipsEndWhereTheyWereRestored) {
+    Drawing d(40, 40);
+    {
+        Painter p(d);
+        p.save();
+        p.clipRect(0, 0, 20, 40);
+        p.clipRect(0, 0, 40, 20);
+        p.fillRect(0, 0, 40, 40, red);
+        p.restore();
+        p.restore();   // (one too many: nothing)
+        p.fillRect(30, 30, 5, 5, blue);
+        p.clipRect(0, 0, 1, 1);
+        p.beginLayer(1);   // left open
+    }
+    using K = Drawing::Op::Kind;
+    std::vector<K> kinds;
+    for (const auto& op : d.ops()) kinds.push_back(op.kind);
+    EXPECT_EQ(kinds, (std::vector<K>{K::Clip, K::Clip, K::Fill, K::Unclip, K::Fill, K::Clip, K::BeginLayer, K::EndLayer, K::Unclip}));
+    EXPECT_EQ(d.ops()[3].count, 2u);
+    Canvas c(40, 40);
+    d.play(c);
+    EXPECT_EQ(at(c, 10, 10).r, 255);
+    EXPECT_EQ(at(c, 30, 10).a, 0);
+    EXPECT_EQ(at(c, 32, 32).b, 255);
+    Canvas after(40, 40);   // nothing of the first play's clip is left for the next
+    d.play(after);
+    EXPECT_EQ(c.toRaster().rgba, after.toRaster().rgba);
+}
