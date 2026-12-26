@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -149,19 +153,67 @@ Painter::TextSize Painter::measureText(std::string_view text, float size, uint16
     return m ? TextSize{m->advance, m->ascent, m->descent} : TextSize{};
 }
 
+namespace {
+
+// Lines of text lately drawn, as they came out: the same words in the next frame are not
+// made again, and are the same picture to the graphics card, which has kept it.
+struct Line {
+    std::string text;
+    float size = 0, scale = 0;
+    uint16_t weight = 0;
+    std::shared_ptr<const raster::Raster> mask;   // none: nothing to see
+    float ascent = 0;
+};
+constexpr size_t kLines = 512, kLineBytes = 24u << 20;
+std::mutex g_lines_lock;
+std::list<Line> g_lines;   // the latest first
+size_t g_line_bytes = 0;
+
+size_t bytesOf(const Line& l) { return l.text.size() + (l.mask ? l.mask->rgba.size() : 0); }
+
+}  // namespace
+
 void Painter::drawText(std::string_view text, float x, float y, float size, Color color, uint16_t weight) {
     const State& st = states_.back();
     // Drawn at the pixels it will have, so it's as sharp as the widgets' text beside it.
     const float scale = std::clamp(st.ctm.scale(), 0.05f, 16.0f);
-    auto m = textMask(text, size, weight, scale, true);
-    if (!m || m->mask.empty()) return;
+    std::shared_ptr<const raster::Raster> mask;
+    float ascent = 0;
+    bool known = false;
+    {
+        const std::lock_guard lock(g_lines_lock);
+        for (auto it = g_lines.begin(); it != g_lines.end(); ++it)
+            if (it->size == size && it->scale == scale && it->weight == weight && it->text == text) {
+                g_lines.splice(g_lines.begin(), g_lines, it);
+                mask = it->mask, ascent = it->ascent, known = true;
+                break;
+            }
+    }
+    if (!known) {
+        auto m = textMask(text, size, weight, scale, true);
+        Line line{.text = std::string(text), .size = size, .scale = scale, .weight = weight};
+        if (m && !m->mask.empty()) {
+            line.ascent = ascent = m->ascent;
+            line.mask = mask = std::make_shared<const raster::Raster>(std::move(m->mask));
+        }
+        if (bytesOf(line) <= kLineBytes / 4) {
+            const std::lock_guard lock(g_lines_lock);
+            g_line_bytes += bytesOf(line);
+            g_lines.push_front(std::move(line));
+            while (g_lines.size() > kLines || g_line_bytes > kLineBytes) {
+                g_line_bytes -= bytesOf(g_lines.back());
+                g_lines.pop_back();
+            }
+        }
+    }
+    if (!mask) return;
     const raster::Color tint = toRaster({color.r, color.g, color.b, 1.0f});
-    const raster::Matrix to = st.ctm.after(raster::Matrix::translate(x, y - m->ascent).after(raster::Matrix::scaling(1 / scale, 1 / scale)));
+    const raster::Matrix to = st.ctm.after(raster::Matrix::translate(x, y - ascent).after(raster::Matrix::scaling(1 / scale, 1 / scale)));
     if (drawing_) {
-        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::make_shared<const raster::Raster>(std::move(m->mask)), .matrix = to, .opacity = color.a, .tint = tint});
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::move(mask), .matrix = to, .opacity = color.a, .tint = tint});
         return;
     }
-    imageWith(m->mask, to, color.a, &tint);
+    imageWith(*mask, to, color.a, &tint);
 }
 
 }  // namespace fbx::x2d

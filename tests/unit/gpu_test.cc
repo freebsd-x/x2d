@@ -304,6 +304,29 @@ TEST(Gpu, APictureIsSentOnceAndKept) {
     EXPECT_EQ(gpu()->picturesSent(), before + 22) << "still held, still there";
 }
 
+// The same words in the next frame are the same picture: made once, sent once.
+TEST(Gpu, TextDrawnAgainIsNotSentAgain) {
+    NEEDS_VULKAN();
+    const auto frame = [&](const char* words, Raster& out) {
+        Drawing d(200, 40);
+        {
+            Painter p(d);
+            p.drawText(words, 4, 28, 20, red);
+            p.drawText(words, 4, 28, 20, blue);
+        }
+        return gpu()->draw(d, out);
+    };
+    Raster first, again;
+    ASSERT_TRUE(frame("Sent once, x2d", first)) << gpu()->problem();
+    const uint64_t before = gpu()->picturesSent();
+    ASSERT_TRUE(frame("Sent once, x2d", again));
+    EXPECT_EQ(gpu()->picturesSent(), before);
+    EXPECT_EQ(first.rgba, again.rgba);
+    ASSERT_TRUE(frame("Other words", again));
+    EXPECT_EQ(gpu()->picturesSent(), before + 1) << "in two colours, one picture";
+    EXPECT_NE(first.rgba, again.rgba);
+}
+
 // What a failed drawing leaves is nothing kept: the next goes as if the first.
 TEST(Gpu, AfterAFailureAPictureGoesAgain) {
     NEEDS_VULKAN();
