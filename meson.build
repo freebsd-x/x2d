@@ -4,6 +4,7 @@
 # Exports:
 #   libx2d   — static_library target; libfbx-ui takes it whole, as it does libxkit
 #   x2d_dep  — for programs without the toolkit: libx2d and xrender_dep
+#   x2d_gpu_dep — that, and drawing by the graphics card
 
 x2d_inc = include_directories('include', '../xrender/include')
 
@@ -15,8 +16,26 @@ libx2d = static_library('x2d',
 
 x2d_dep = declare_dependency(link_with : libx2d, include_directories : x2d_inc, dependencies : [xrender_dep, xraster_dep])
 
+# The same drawings by the graphics card (x2d/gpu.h), on Vulkan. A library of its own for
+# now: nothing in libfbx-ui uses it yet. Its shaders go into it: an app in the sandbox opens
+# no files.
+x2d_shaders = []
+foreach s : ['draw.vert', 'draw.frag']
+  x2d_shaders += custom_target('x2d_' + s.underscorify(),
+    input : 'shaders' / s, output : 'x2d_' + s + '.inc',
+    command : [glslc, '-O', '--target-env=vulkan1.1', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
+endforeach
+libx2d_gpu = static_library('x2d_gpu', 'src/gpu.cc', x2d_shaders,
+  include_directories : x2d_inc,
+  cpp_args : ['-Wno-missing-designated-field-initializers'],
+  dependencies : [vulkan_dep, xraster_dep])
+x2d_gpu_dep = declare_dependency(link_with : libx2d_gpu, dependencies : [x2d_dep, vulkan_dep])
+
 if gtest_dep.found()
   test('x2d Painter',
     executable('x2d_painter_test', 'tests/unit/painter_test.cc', dependencies : [gtest_dep, x2d_dep]),
+    suite : 'unit')
+  test('x2d on the graphics card',
+    executable('x2d_gpu_test', 'tests/unit/gpu_test.cc', dependencies : [gtest_dep, x2d_gpu_dep]),
     suite : 'unit')
 endif
