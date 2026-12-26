@@ -57,6 +57,7 @@ public:
 
 private:
     friend class Painter;
+    friend class GpuRenderer;   // (its trial drawing)
     uint32_t width_, height_;
     std::vector<Op> ops_;
 };

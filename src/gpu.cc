@@ -930,7 +930,21 @@ std::expected<std::unique_ptr<GpuRenderer>, std::string> GpuRenderer::create(con
     } catch (const std::bad_alloc&) {
         return std::unexpected(std::string{"Out of memory"});
     }
-    return std::unique_ptr<GpuRenderer>(new GpuRenderer(std::move(impl)));
+    std::unique_ptr<GpuRenderer> made(new GpuRenderer(std::move(impl)));
+    // Tried before it's trusted: a driver may take every call and draw nothing (one that
+    // doesn't bring the samples together, say). A square on nothing, and both looked at.
+    Drawing trial(16, 16);
+    Drawing::Op square{.kind = Drawing::Op::Kind::Fill};
+    square.contours = {{{4, 4}, {12, 4}, {12, 12}, {4, 12}}};
+    square.paint.color = {255, 0, 0, 255};
+    trial.ops_.push_back(std::move(square));
+    raster::Raster seen;
+    if (!made->draw(trial, seen)) return std::unexpected(made->problem());
+    const uint8_t* in = &seen.rgba[(8 * 16 + 8) * 4];
+    const uint8_t* out = &seen.rgba[(1 * 16 + 1) * 4];
+    if (in[0] < 250 || in[1] > 5 || in[2] > 5 || in[3] < 250 || out[3] > 5)
+        return std::unexpected(std::string{"This graphics device doesn't draw as it should: the processor will"});
+    return made;
 }
 
 bool GpuRenderer::draw(const Drawing& drawing, raster::Raster& out) {
