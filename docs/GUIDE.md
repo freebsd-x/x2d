@@ -168,6 +168,26 @@ if (!gpu || !(*gpu)->draw(d, out)) {              // no card: the processor, the
 Give the renderer back before the program ends, not in a static object's destructor.
 Link `x2d_gpu_dep`.
 
+The two are both a `Renderer` (`x2d/renderer.h`), so a program can hold one and not mind
+which it has:
+
+```cpp
+std::unique_ptr<Renderer> r = bestRenderer();     // the card, or else the processor
+if (!r->draw(d, out)) show(r->problem());
+```
+
+- `CpuRenderer` is the processor's: always there, no Vulkan, and to the byte what a
+  `Painter` puts on a canvas. It is in `x2d_dep`.
+- `bestRenderer()` gives a `GpuRenderer` where there is a card and a `CpuRenderer`
+  where there isn't. It never picks Vulkan worked out by the processor: our own drawing
+  is as fast, and exact.
+- `GpuRenderer::open` takes a picture of somebody else's on the same card (a window's)
+  and `draw(drawing, surface)` fills it with no copy. `CanvasWidget` does this for you.
+
+`x2d_bench` tells how long a full-window canvas takes on a machine, with no desktop
+running: by the processor, by the card read back, and by the card into a shared picture.
+`x2d_bench --size 1920x1080 --frames 120`; `--software` for Vulkan on the processor.
+
 ## Without the toolkit
 
 A tool or a game makes its own canvas and reads the pixels back:
@@ -194,7 +214,8 @@ handed to the desktop as a picture, so a canvas that seldom changes gains nothin
 
 ## Where to look
 
-- The headers: `x2d/painter.h`, `x2d/drawing.h`, `x2d/gpu.h`. The widget: `xkit/canvas.h`.
+- The headers: `x2d/painter.h`, `x2d/drawing.h`, `x2d/renderer.h`, `x2d/gpu.h`. The
+  widget: `xkit/canvas.h`.
 - Examples in the system's own apps: Task Manager's charts, Image Viewer's pen
   (`apps/ImageViewer.xapp/src/edit.cc`).
 - Tests that show what each call puts down: `sdk/x2d/tests/unit/painter_test.cc`; and
