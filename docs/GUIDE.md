@@ -216,6 +216,8 @@ handed to the desktop as a picture, so a canvas that seldom changes gains nothin
 
 - The headers: `x2d/painter.h`, `x2d/drawing.h`, `x2d/renderer.h`, `x2d/gpu.h`. The
   widget: `xkit/canvas.h`.
+- An app to start from, which builds against the installed SDK:
+  `sdk/xkit/template-canvas`.
 - Examples in the system's own apps: Task Manager's charts, Image Viewer's pen
   (`apps/ImageViewer.xapp/src/edit.cc`).
 - Tests that show what each call puts down: `sdk/x2d/tests/unit/painter_test.cc`; and
