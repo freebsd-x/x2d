@@ -986,4 +986,9 @@ bool GpuRenderer::onCpu() const noexcept { return impl_->cpu; }
 int GpuRenderer::samples() const noexcept { return static_cast<int>(impl_->samples); }
 uint64_t GpuRenderer::picturesSent() const noexcept { return impl_->pictures_sent; }
 
+std::unique_ptr<Renderer> bestRenderer() {
+    if (auto card = GpuRenderer::create(); card && !(*card)->onCpu()) return std::move(*card);
+    return std::make_unique<CpuRenderer>();
+}
+
 }  // namespace fbx::x2d

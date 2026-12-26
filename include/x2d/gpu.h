@@ -21,7 +21,7 @@
 #include <memory>
 #include <string>
 
-#include "x2d/drawing.h"
+#include "x2d/renderer.h"
 
 namespace fbx::x2d {
 
@@ -36,7 +36,7 @@ struct SharedMemory {
     std::array<uint8_t, 16> device{}, driver{};   // the card it's on, and its driver (UUIDs)
 };
 
-class GpuRenderer {
+class GpuRenderer final : public Renderer {
 public:
     struct Options {
         bool software = false;   // the processor's Vulkan, even where there's a card
@@ -47,11 +47,11 @@ public:
     // Vulkan has taken itself apart by then.
     static std::expected<std::unique_ptr<GpuRenderer>, std::string> create(const Options& options);
     static std::expected<std::unique_ptr<GpuRenderer>, std::string> create() { return create(Options{}); }
-    ~GpuRenderer();
+    ~GpuRenderer() override;
 
     // The drawing on nothing, as straight RGBA in `out`. False: it couldn't (problem() says
     // why), `out` is as it was, and play() will do.
-    bool draw(const Drawing& drawing, raster::Raster& out);
+    bool draw(const Drawing& drawing, raster::Raster& out) override;
 
     // Another's picture to draw in. Null: it can't be (problem() says why; the fd is still
     // the caller's), and draw() into a Raster will do. It may outlive the renderer.
@@ -60,9 +60,9 @@ public:
     // The drawing, of the surface's size, in it: on nothing, its colours times their alpha
     // (premultiplied). The call returns when it is drawn. False: it couldn't.
     bool draw(const Drawing& drawing, Surface& surface);
-    [[nodiscard]] const std::string& problem() const noexcept;
+    [[nodiscard]] const std::string& problem() const noexcept override;
     [[nodiscard]] const std::string& deviceName() const noexcept;
-    [[nodiscard]] bool onCpu() const noexcept;
+    [[nodiscard]] bool onCpu() const noexcept override;
     [[nodiscard]] int samples() const noexcept;
     // How many pictures have gone to the device. One a drawing shows again and again goes
     // once: it is kept there while anyone holds it (so a picture, once drawn, mustn't be
@@ -74,5 +74,10 @@ private:
     explicit GpuRenderer(std::shared_ptr<Impl> impl);
     std::shared_ptr<Impl> impl_;
 };
+
+// The card's where there is one, or else the processor's own (never Vulkan worked out by
+// the processor: ours is as fast, and exact). In a sandboxed app: before the sandbox closes.
+// Give it back before the program ends, as a GpuRenderer.
+[[nodiscard]] std::unique_ptr<Renderer> bestRenderer();
 
 }  // namespace fbx::x2d

@@ -1,5 +1,6 @@
 // The painter (x2d/painter.h): what each of its calls puts on a canvas.
 #include "x2d/painter.h"
+#include "x2d/renderer.h"
 
 #include <cmath>
 
@@ -269,6 +270,36 @@ TEST(Drawing, PlaysBackJustAsItWasDrawn) {
     k2.play(p2);
     k2.play(p2);
     EXPECT_EQ(s2.toRaster().rgba, p2.toRaster().rgba);
+}
+
+// The processor's renderer: the same pixels as a Painter on a canvas, and it says why not.
+TEST(CpuRenderer, DrawsWhatThePainterDraws) {
+    Canvas straight(200, 150);
+    {
+        Painter p(straight, 1);
+        everything(p);
+    }
+    Drawing kept(200, 150);
+    {
+        Painter p(kept, 1);
+        everything(p);
+    }
+    CpuRenderer cpu;
+    Renderer& r = cpu;
+    EXPECT_TRUE(r.onCpu());
+    fbx::raster::Raster out;
+    ASSERT_TRUE(r.draw(kept, out)) << r.problem();
+    EXPECT_TRUE(r.problem().empty());
+    EXPECT_EQ(out.width, 200u);
+    EXPECT_EQ(out.height, 150u);
+    EXPECT_EQ(out.rgba, straight.toRaster().rgba);
+
+    const fbx::raster::Raster before = out;
+    EXPECT_FALSE(r.draw(Drawing(0, 10), out));
+    EXPECT_FALSE(r.problem().empty());
+    EXPECT_EQ(out.rgba, before.rgba) << "what couldn't be drawn leaves the picture alone";
+    ASSERT_TRUE(r.draw(Drawing(4, 4), out));          // nothing drawn: nothing there
+    EXPECT_EQ(out.rgba, std::vector<uint8_t>(64, 0));
 }
 
 TEST(Drawing, ClipsEndWhereTheyWereRestored) {

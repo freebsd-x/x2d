@@ -9,7 +9,7 @@
 x2d_inc = include_directories('include', '../xrender/include')
 
 libx2d = static_library('x2d',
-  'src/painter.cc', 'src/painter_text.cc',
+  'src/painter.cc', 'src/painter_text.cc', 'src/renderer.cc',
   include_directories : x2d_inc,
   # (not linked with libxrender here: whoever links the program does, once)
   dependencies : [xraster_dep, freetype_dep, harfbuzz_dep])
@@ -30,6 +30,9 @@ libx2d_gpu = static_library('x2d_gpu', 'src/gpu.cc', x2d_shaders,
   cpp_args : ['-Wno-missing-designated-field-initializers'],
   dependencies : [vulkan_dep, xraster_dep])
 x2d_gpu_dep = declare_dependency(link_with : libx2d_gpu, dependencies : [x2d_dep, vulkan_dep])
+
+# How long a full-window canvas takes, by the processor and by the card (no desktop needed).
+executable('x2d_bench', 'tools/x2d_bench.cc', dependencies : [x2d_gpu_dep], install : false)
 
 if gtest_dep.found()
   test('x2d Painter',
