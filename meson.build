@@ -2,7 +2,7 @@
 # Included via subdir('sdk/x2d') from the root meson.build, after sdk/xrender (it stands on
 # the rasteriser and the fonts) and before sdk/xkit (whose CanvasWidget shows it).
 # Exports:
-#   libx2d   — static_library target; libfreebsdx-ui takes it whole, as it does libxkit
+#   libx2d   — static_library target; libfbx-ui takes it whole, as it does libxkit
 #   x2d_dep  — for programs without the toolkit: libx2d and xrender_dep
 
 x2d_inc = include_directories('include', '../xrender/include')
