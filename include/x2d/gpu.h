@@ -15,6 +15,7 @@
 // coloured where the count says inside (stencil, then cover). A clip is one bit of the
 // stencil; a layer is a picture drawn off to the side and put down as one.
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -23,6 +24,17 @@
 #include "x2d/drawing.h"
 
 namespace fbx::x2d {
+
+// A picture of somebody else's on the same graphics card, drawn in without a copy (the
+// app's window has such: xkit/shared_image.h): RGBA, 8 bits, optimal tiling, to be a colour
+// attachment, sampled and copied from; memory of its own, exported as `fd`. Between drawings
+// it's in the general layout and belongs to VK_QUEUE_FAMILY_EXTERNAL.
+struct SharedMemory {
+    int fd = -1;                                  // closed by open(), if it makes a surface of it
+    uint64_t bytes = 0;
+    uint32_t width = 0, height = 0;
+    std::array<uint8_t, 16> device{}, driver{};   // the card it's on, and its driver (UUIDs)
+};
 
 class GpuRenderer {
 public:
@@ -40,6 +52,14 @@ public:
     // The drawing on nothing, as straight RGBA in `out`. False: it couldn't (problem() says
     // why), `out` is as it was, and play() will do.
     bool draw(const Drawing& drawing, raster::Raster& out);
+
+    // Another's picture to draw in. Null: it can't be (problem() says why; the fd is still
+    // the caller's), and draw() into a Raster will do. It may outlive the renderer.
+    class Surface;
+    [[nodiscard]] std::shared_ptr<Surface> open(const SharedMemory& memory);
+    // The drawing, of the surface's size, in it: on nothing, its colours times their alpha
+    // (premultiplied). The call returns when it is drawn. False: it couldn't.
+    bool draw(const Drawing& drawing, Surface& surface);
     [[nodiscard]] const std::string& problem() const noexcept;
     [[nodiscard]] const std::string& deviceName() const noexcept;
     [[nodiscard]] bool onCpu() const noexcept;
@@ -51,8 +71,8 @@ public:
 
 private:
     struct Impl;
-    explicit GpuRenderer(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    explicit GpuRenderer(std::shared_ptr<Impl> impl);
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace fbx::x2d

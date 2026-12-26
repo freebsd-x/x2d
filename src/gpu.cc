@@ -9,12 +9,15 @@
 #include "x2d/gpu.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 namespace fbx::x2d {
@@ -80,6 +83,13 @@ struct Target {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     bool fresh = true;
 };
+// Somebody else's picture on this device (GpuRenderer::open), to be drawn in.
+struct Theirs {
+    Image image;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;   // of targets[0]'s samples and the stencil, brought together in it
+    uint64_t sized = 0;                           // which of those it was made for
+    uint32_t w = 0, h = 0;
+};
 // A picture of a drawing's on the device, kept for the next drawing that has it. A picture
 // given to a painter isn't changed afterwards, so it's the same one for as long as anyone
 // holds it.
@@ -122,6 +132,10 @@ struct GpuRenderer::Impl {
     VkSampler clamp = VK_NULL_HANDLE;
     VkDescriptorPool sets_pool = VK_NULL_HANDLE;
     uint32_t sets_room = 0;
+
+    bool can_share = false;
+    std::array<uint8_t, 16> device_uuid{}, driver_uuid{};
+    uint64_t sized = 0;   // one more each time the targets are made anew
 
     uint32_t width = 0, height = 0;
     Image stencil;
@@ -192,7 +206,19 @@ struct GpuRenderer::Impl {
         if (family == n) throw Failure{"The graphics device draws nothing"};
         const float priority = 1;
         const VkDeviceQueueCreateInfo qi{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
-        const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
+        // Drawing in another's memory (the window's): where the device can pass memory by fd.
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> extensions(n);
+        vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, extensions.data());
+        const char* share = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+        can_share = std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
+        VkPhysicalDeviceIDProperties ids{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 more{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids};
+        vkGetPhysicalDeviceProperties2(physical, &more);
+        std::memcpy(device_uuid.data(), ids.deviceUUID, 16);
+        std::memcpy(driver_uuid.data(), ids.driverUUID, 16);
+        const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+                                    .enabledExtensionCount = can_share ? 1u : 0u, .ppEnabledExtensionNames = &share};
         check(vkCreateDevice(physical, &di, nullptr, &device), "Opening the graphics device");
         vkGetDeviceQueue(device, family, 0, &queue);
         const VkCommandPoolCreateInfo pi{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
@@ -376,6 +402,62 @@ struct GpuRenderer::Impl {
         }
         targets.clear();
         drop(stencil);
+        ++sized;
+    }
+
+    // ── another's picture ────────────────────────────────────────────────────
+
+    void import(const SharedMemory& m, Theirs& t) {
+        if (!can_share) throw Failure{"This device can't draw in another's memory"};
+        if (m.device != device_uuid || m.driver != driver_uuid) throw Failure{"That memory is on another graphics device"};
+        const uint32_t most = std::min({limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxFramebufferHeight});
+        if (m.fd < 0 || !m.width || !m.height || m.width > most || m.height > most) throw Failure{"That memory is no picture"};
+        t.w = m.width, t.h = m.height;
+        try {
+            const VkExternalMemoryImageCreateInfo ei{.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+            const VkImageCreateInfo ii{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ei, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                       .extent = {m.width, m.height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            check(vkCreateImage(device, &ii, nullptr, &t.image.image), "Making a picture");
+            VkMemoryRequirements need;
+            vkGetImageMemoryRequirements(device, t.image.image, &need);
+            if (need.size > m.bytes) throw Failure{"That memory is too small for its picture"};
+            const VkMemoryDedicatedAllocateInfo of{.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = t.image.image};
+            // (A copy of the fd goes in: Vulkan's once it's taken, ours to close if it isn't.)
+            VkImportMemoryFdInfoKHR from{.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &of, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+            from.fd = ::fcntl(m.fd, F_DUPFD_CLOEXEC, 3);
+            const VkMemoryAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &from, .allocationSize = m.bytes,
+                                          .memoryTypeIndex = memoryType(need.memoryTypeBits, {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0})};
+            if (const VkResult r = from.fd < 0 ? VK_ERROR_INVALID_EXTERNAL_HANDLE : vkAllocateMemory(device, &ai, nullptr, &t.image.memory); r != VK_SUCCESS) {
+                if (from.fd >= 0) ::close(from.fd);
+                check(r, "Reaching the other's memory");
+            }
+            check(vkBindImageMemory(device, t.image.image, t.image.memory, 0), "Using the other's memory");
+            const VkImageViewCreateInfo vi{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t.image.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                           .format = VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            check(vkCreateImageView(device, &vi, nullptr, &t.image.view), "Making a view of a picture");
+        } catch (...) {
+            drop(t);
+            throw;
+        }
+    }
+    void drop(Theirs& t) noexcept {
+        if (!device) return;
+        vkDeviceWaitIdle(device);
+        vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+        drop(t.image);
+        t = {};
+    }
+    // Its framebuffer, of the samples and the stencil there are now.
+    void frame(Theirs& t) {
+        if (t.framebuffer && t.sized == sized) return;
+        vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+        t.framebuffer = VK_NULL_HANDLE;
+        const VkImageView views[3] = {targets[0].many.view, stencil.view, t.image.view};
+        const VkFramebufferCreateInfo fi{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 3, .pAttachments = views,
+                                         .width = t.w, .height = t.h, .layers = 1};
+        check(vkCreateFramebuffer(device, &fi, nullptr, &t.framebuffer), "Making somewhere to draw");
+        t.sized = sized;
     }
     // What one draw made for itself.
     void dropSent() noexcept {
@@ -640,8 +722,10 @@ struct GpuRenderer::Impl {
         move(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
-    void draw(const Drawing& d, raster::Raster& out) {
+    // Into `into` if there is one, as it is (premultiplied); or to be read back from `back`.
+    void render(const Drawing& d, Theirs* into) {
         const uint32_t w = d.width(), h = d.height();
+        if (into && (into->w != w || into->h != h)) throw Failure{"The drawing is of another size than the picture it's for"};
         if (!w || !h) throw Failure{"A drawing of no size"};
         if (w > limits.maxImageDimension2D || h > limits.maxImageDimension2D) throw Failure{"The drawing is larger than the graphics device draws"};
         dropSent();
@@ -686,7 +770,8 @@ struct GpuRenderer::Impl {
 
         room(vertices, std::max<size_t>(points.size(), 2) * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         if (!points.empty()) std::memcpy(vertices.bytes, points.data(), points.size() * sizeof(float));
-        room(back, static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (into) frame(*into);
+        else room(back, static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 
         const uint32_t sets_wanted = static_cast<uint32_t>(kept.size() + 1 + targets.size());
         if (sets_wanted > sets_room) {
@@ -717,7 +802,7 @@ struct GpuRenderer::Impl {
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkRect2D all{{0, 0}, {w, h}};
         const auto begin = [&](uint32_t which) {
-            const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = targets[which].framebuffer, .renderArea = all};
+            const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = into && which == 0 ? into->framebuffer : targets[which].framebuffer, .renderArea = all};
             vkCmdBeginRenderPass(commands, &ri, VK_SUBPASS_CONTENTS_INLINE);
             const VkViewport vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
             vkCmdSetViewport(commands, 0, 1, &vp);
@@ -727,6 +812,12 @@ struct GpuRenderer::Impl {
             pipe = -1, set = VK_NULL_HANDLE;
         };
         const VkClearRect everywhere{all, 0, 1};
+        // Theirs is ours while we draw (what it showed is drawn over, all of it).
+        VkImageMemoryBarrier theirs{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = family,
+                                    .image = into ? into->image.image : VK_NULL_HANDLE, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (into) vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &theirs);
         begin(0);
         for (const Step& s : steps) switch (s.what) {
                 case Step::What::Target:
@@ -761,9 +852,16 @@ struct GpuRenderer::Impl {
             }
         vkCmdEndRenderPass(commands);
         // (A layer still open would have left us in its pass: plan() closes them all.)
-        move(targets[0].flat.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
-        vkCmdCopyImageToBuffer(commands, targets[0].flat.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, 1, &copy);
+        if (into) {   // and theirs again, as they gave it
+            theirs.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, theirs.dstAccessMask = 0;
+            theirs.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            std::swap(theirs.srcQueueFamilyIndex, theirs.dstQueueFamilyIndex);
+            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &theirs);
+        } else {
+            move(targets[0].flat.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+            vkCmdCopyImageToBuffer(commands, targets[0].flat.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, 1, &copy);
+        }
         check(vkEndCommandBuffer(commands), "Ending the drawing");
         check(vkResetFences(device, 1, &fence), "Getting ready");
         const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
@@ -773,6 +871,11 @@ struct GpuRenderer::Impl {
             if (k.fresh) k.fresh = false, ++pictures_sent;
         dropSent();
         tidyKept();
+    }
+
+    void draw(const Drawing& d, raster::Raster& out) {
+        render(d, nullptr);
+        const uint32_t w = d.width(), h = d.height();
 
         // Straight again, as a Raster is.
         raster::Raster made;
@@ -795,11 +898,26 @@ struct GpuRenderer::Impl {
     }
 };
 
-GpuRenderer::GpuRenderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+class GpuRenderer::Surface {
+public:
+    Surface(std::shared_ptr<Impl> of, Theirs t) : of_(std::move(of)), theirs(t) {}
+    ~Surface() { of_->drop(theirs); }
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+    [[nodiscard]] bool isOf(const Impl* i) const noexcept { return of_.get() == i; }
+
+private:
+    std::shared_ptr<Impl> of_;
+
+public:
+    Theirs theirs;
+};
+
+GpuRenderer::GpuRenderer(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GpuRenderer::~GpuRenderer() = default;
 
 std::expected<std::unique_ptr<GpuRenderer>, std::string> GpuRenderer::create(const Options& options) {
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
     impl->options = options;
     try {
         impl->open();
@@ -822,6 +940,40 @@ bool GpuRenderer::draw(const Drawing& drawing, raster::Raster& out) {
         impl_->problem = "Out of memory";
     }
     // Whatever was half done: nothing of it is used again.
+    vkDeviceWaitIdle(impl_->device);
+    impl_->dropSent();
+    impl_->dropKept();
+    return false;
+}
+
+std::shared_ptr<GpuRenderer::Surface> GpuRenderer::open(const SharedMemory& memory) {
+    Theirs t;
+    try {
+        impl_->import(memory, t);
+        auto made = std::make_shared<Surface>(impl_, t);
+        ::close(memory.fd);
+        impl_->problem.clear();
+        return made;
+    } catch (const Failure& f) {
+        impl_->problem = f.what;
+    } catch (const std::bad_alloc&) {
+        impl_->drop(t);
+        impl_->problem = "Out of memory";
+    }
+    return nullptr;
+}
+
+bool GpuRenderer::draw(const Drawing& drawing, Surface& surface) {
+    try {
+        if (!surface.isOf(impl_.get())) throw Failure{"That surface is another renderer's"};
+        impl_->render(drawing, &surface.theirs);
+        impl_->problem.clear();
+        return true;
+    } catch (const Failure& f) {
+        impl_->problem = f.what;
+    } catch (const std::bad_alloc&) {
+        impl_->problem = "Out of memory";
+    }
     vkDeviceWaitIdle(impl_->device);
     impl_->dropSent();
     impl_->dropKept();
