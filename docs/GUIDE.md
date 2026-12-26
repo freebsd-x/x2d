@@ -4,7 +4,9 @@ x2d is the canvas of the FreeBSD-X SDK. The toolkit (xkit) draws boxes, text and
 pictures; x2d draws everything else: a chart, a gauge, a drawing, a game's board.
 
 It is drawn by the processor into a picture, so it looks the same on every machine,
-with a graphics card or without, and works in tools that have no window at all.
+with a graphics card or without, and works in tools that have no window at all. A large
+canvas that changes every frame can be drawn by the graphics card instead, with the same
+calls (see "On the graphics card").
 
 ```
    your app
@@ -16,7 +18,7 @@ with a graphics card or without, and works in tools that have no window at all.
    xrender       the rasteriser, fonts, picture decoders
 ```
 
-Everything is in one header, `x2d/painter.h`, in namespace `fbx::x2d`. An app links
+Drawing is in one header, `x2d/painter.h`, in namespace `fbx::x2d`. An app links
 `libfbx-ui`, which has x2d in it.
 
 ## In an app: CanvasWidget
@@ -111,11 +113,60 @@ painter.endLayer();
 painter.drawText("42 %", x, baseline, textSize(TextRole::Body), Color{0, 0, 0});
 const auto size = Painter::measureText("42 %", 14);      // width, ascent, descent
 painter.drawImage(picture, x, y, w, h, /*opacity=*/1);   // an fbx::raster::Raster, stretched
+painter.drawImage(held, x, y, w, h);                     // a std::shared_ptr<const Raster>
 ```
+
+A picture you draw again and again is best given as a `shared_ptr`: it is not copied,
+and the graphics card keeps it from one frame to the next. Don't change it once it has
+been drawn; make another.
 
 Text is one line in the desktop's font, placed by the same transforms as everything
 else. For paragraphs, labels and anything a screen reader should read, use the
 toolkit's text widgets and lay the canvas beside them.
+
+## On the graphics card
+
+For a canvas the size of the window that changes every frame (a game's board, a big
+chart that moves), the card can do the filling:
+
+```cpp
+chart->setOnCard(true);
+
+return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [&](XBusClient&) {
+    CanvasWidget::prepareCard();      // opens the device: before the sandbox closes
+});
+```
+
+- Your drawing function is the same. Where there is no card (`prepareCard()` is false,
+  `CanvasWidget::cardProblem()` says why), or the card fails, the processor draws as
+  ever.
+- The picture is the same but for the edges of shapes, which the card smooths in four
+  steps where the processor works out exactly how much of a pixel is covered.
+- Every redraw draws all of it: `redraw(x, y, w, h)` saves nothing here.
+- Pictures and lines of text are kept on the card between frames.
+
+Without the toolkit the same is two classes. A `Drawing` (`x2d/drawing.h`) keeps what a
+painter did; a `GpuRenderer` (`x2d/gpu.h`) makes it into pixels:
+
+```cpp
+#include "x2d/gpu.h"
+
+auto gpu = GpuRenderer::create();                 // an error says why not
+Drawing d(1280, 720);
+{
+    Painter p(d, scale);                          // the same Painter
+    p.fill(shape, brush);
+}
+fbx::raster::Raster out;
+if (!gpu || !(*gpu)->draw(d, out)) {              // no card: the processor, the same drawing
+    fbx::raster::Canvas canvas(1280, 720);
+    d.play(canvas);
+    out = canvas.toRaster();
+}
+```
+
+Give the renderer back before the program ends, not in a static object's destructor.
+Link `x2d_gpu_dep`.
 
 ## Without the toolkit
 
@@ -138,11 +189,13 @@ Outside the FreeBSD-X build, link what `pkg-config fbx-ui` says.
 The processor fills every pixel a shape covers, so the cost follows the area drawn, not
 the number of shapes. A chart or a drawing redrawn when it changes is cheap; a canvas
 the size of the window redrawn sixty times a second is not. Redraw the part that
-changed. Drawing on the graphics card with the same API is on the roadmap (item 19).
+changed, or have the card draw it ("On the graphics card"). The card's frame is still
+handed to the desktop as a picture, so a canvas that seldom changes gains nothing there.
 
 ## Where to look
 
-- The header: `x2d/painter.h`. The widget: `xkit/canvas.h`.
+- The headers: `x2d/painter.h`, `x2d/drawing.h`, `x2d/gpu.h`. The widget: `xkit/canvas.h`.
 - Examples in the system's own apps: Task Manager's charts, Image Viewer's pen
   (`apps/ImageViewer.xapp/src/edit.cc`).
-- Tests that show what each call puts down: `sdk/x2d/tests/unit/painter_test.cc`.
+- Tests that show what each call puts down: `sdk/x2d/tests/unit/painter_test.cc`; and
+  the card beside the processor: `sdk/x2d/tests/unit/gpu_test.cc`.
