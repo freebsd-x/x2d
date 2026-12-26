@@ -15,6 +15,7 @@
 // coloured where the count says inside (stencil, then cover). A clip is one bit of the
 // stencil; a layer is a picture drawn off to the side and put down as one.
 
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <string>
@@ -43,6 +44,10 @@ public:
     [[nodiscard]] const std::string& deviceName() const noexcept;
     [[nodiscard]] bool onCpu() const noexcept;
     [[nodiscard]] int samples() const noexcept;
+    // How many pictures have gone to the device. One a drawing shows again and again goes
+    // once: it is kept there while anyone holds it (so a picture, once drawn, mustn't be
+    // changed: make another).
+    [[nodiscard]] uint64_t picturesSent() const noexcept;
 
 private:
     struct Impl;

@@ -162,6 +162,9 @@ public:
     [[nodiscard]] static TextSize measureText(std::string_view text, float size, uint16_t weight = 400);
     // A picture stretched over the rectangle.
     void drawImage(const raster::Raster& picture, float x, float y, float w, float h, float opacity = 1);
+    // The same, of a picture held by both: into a Drawing it isn't copied, and the graphics
+    // card keeps it from one frame to the next. It mustn't be changed once drawn.
+    void drawImage(std::shared_ptr<const raster::Raster> picture, float x, float y, float w, float h, float opacity = 1);
     // Every pixel see-through again (the clip left aside).
     void clear();
 
@@ -182,6 +185,7 @@ private:
     void fillWith(const raster::Contours& device, bool even_odd, const raster::Paint& paint);
     void patternWith(const raster::Contours& device, bool even_odd, const raster::Raster& picture, const raster::Matrix& tile);
     void imageWith(const raster::Raster& picture, const raster::Matrix& to, float opacity, const raster::Color* tint);
+    [[nodiscard]] raster::Matrix imageTo(const raster::Raster& picture, float x, float y, float w, float h) const;
     friend class Drawing;
 
     raster::Canvas* canvas_ = nullptr;   // drawn on, or

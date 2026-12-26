@@ -80,12 +80,19 @@ struct Target {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     bool fresh = true;
 };
-struct Sent {   // a picture of the drawing's, on the device for this draw
-    const raster::Raster* from = nullptr;
+// A picture of a drawing's on the device, kept for the next drawing that has it. A picture
+// given to a painter isn't changed afterwards, so it's the same one for as long as anyone
+// holds it.
+struct Kept {
+    std::weak_ptr<const raster::Raster> from;
     uint32_t w = 0, h = 0;
-    VkDeviceSize at = 0;
     Image image;
+    uint64_t used = 0;      // the last draw to show it
+    bool fresh = true;      // not sent yet
+    VkDeviceSize at = 0;    // where in the staging buffer, while fresh
 };
+// As much of pictures as is kept that the drawing in hand doesn't show.
+constexpr VkDeviceSize kKeptBytes = 96u << 20;
 
 }  // namespace
 
@@ -125,7 +132,9 @@ struct GpuRenderer::Impl {
     // One draw.
     std::vector<float> points;
     std::vector<Step> steps;
-    std::vector<Sent> sent;
+    std::vector<Kept> kept;
+    std::vector<std::shared_ptr<const raster::Raster>> held;   // this draw's, so none goes away under it
+    uint64_t draws = 0, pictures_sent = 0;
     std::vector<const raster::GradientPaint*> gradients;
     Image ramp;
     std::map<VkImageView, VkDescriptorSet> sets;
@@ -135,6 +144,7 @@ struct GpuRenderer::Impl {
         if (device) {
             vkDeviceWaitIdle(device);
             dropSent();
+            dropKept();
             dropTargets();
             for (Buffer* b : {&vertices, &staging, &back}) drop(*b);
             vkDestroyDescriptorPool(device, sets_pool, nullptr);
@@ -367,11 +377,35 @@ struct GpuRenderer::Impl {
         targets.clear();
         drop(stencil);
     }
+    // What one draw made for itself.
     void dropSent() noexcept {
-        for (Sent& s : sent) drop(s.image);
-        sent.clear();
+        held.clear();
         drop(ramp);
         sets.clear();
+    }
+    void dropKept() noexcept {
+        for (Kept& k : kept) drop(k.image);
+        kept.clear();
+    }
+    // Pictures nobody holds any more go; and, past kKeptBytes, those shown longest ago
+    // that the last draw didn't show.
+    void tidyKept() noexcept {
+        std::erase_if(kept, [&](Kept& k) {
+            if (!k.from.expired()) return false;
+            drop(k.image);
+            return true;
+        });
+        VkDeviceSize bytes = 0;
+        for (const Kept& k : kept) bytes += static_cast<VkDeviceSize>(k.w) * k.h * 4;
+        while (bytes > kKeptBytes) {
+            auto oldest = kept.end();
+            for (auto it = kept.begin(); it != kept.end(); ++it)
+                if (it->used != draws && (oldest == kept.end() || it->used < oldest->used)) oldest = it;
+            if (oldest == kept.end()) break;
+            bytes -= static_cast<VkDeviceSize>(oldest->w) * oldest->h * 4;
+            drop(oldest->image);
+            kept.erase(oldest);
+        }
     }
     void size(uint32_t w, uint32_t h) {
         if (w != width || h != height || !stencil.image) {
@@ -442,11 +476,15 @@ struct GpuRenderer::Impl {
         push.m0[0] = to_canvas_inverse.a, push.m0[1] = to_canvas_inverse.c, push.m0[2] = to_canvas_inverse.e;
         push.m1[0] = to_canvas_inverse.b, push.m1[1] = to_canvas_inverse.d, push.m1[2] = to_canvas_inverse.f;
     }
-    int pictureOf(const raster::Raster* r) {
-        for (size_t i = 0; i < sent.size(); ++i)
-            if (sent[i].from == r) return static_cast<int>(i);
-        sent.push_back({.from = r, .w = r->width, .h = r->height});
-        return static_cast<int>(sent.size() - 1);
+    int pictureOf(const std::shared_ptr<const raster::Raster>& r) {
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (kept[i].from.lock() != r) continue;
+            if (kept[i].used != draws) held.push_back(r), kept[i].used = draws;
+            return static_cast<int>(i);
+        }
+        held.push_back(r);
+        kept.push_back({.from = r, .w = r->width, .h = r->height, .used = draws});
+        return static_cast<int>(kept.size() - 1);
     }
     bool fits(const raster::Raster* r) const {
         return r && !r->empty() && r->width <= limits.maxImageDimension2D && r->height <= limits.maxImageDimension2D &&
@@ -518,7 +556,7 @@ struct GpuRenderer::Impl {
                     from(s.push, *back);
                     s.push.kind = kSideBySide;
                     s.push.g[0] = 1.0f / static_cast<float>(op.picture->width), s.push.g[1] = 1.0f / static_cast<float>(op.picture->height);
-                    s.picture = pictureOf(op.picture.get());
+                    s.picture = pictureOf(op.picture);
                     break;
                 }
                 case K::Image: {
@@ -536,7 +574,7 @@ struct GpuRenderer::Impl {
                     if (op.tint) s.push.color[0] = op.tint->r / 255.0f, s.push.color[1] = op.tint->g / 255.0f, s.push.color[2] = op.tint->b / 255.0f, s.push.color[3] = 1;
                     s.push.opacity = op.opacity;
                     s.push.g[0] = 1 / w, s.push.g[1] = 1 / h;
-                    s.picture = pictureOf(op.picture.get());
+                    s.picture = pictureOf(op.picture);
                     break;
                 }
                 case K::Clip:
@@ -607,6 +645,7 @@ struct GpuRenderer::Impl {
         if (!w || !h) throw Failure{"A drawing of no size"};
         if (w > limits.maxImageDimension2D || h > limits.maxImageDimension2D) throw Failure{"The drawing is larger than the graphics device draws"};
         dropSent();
+        ++draws;
         plan(d);
         size(w, h);
 
@@ -615,7 +654,8 @@ struct GpuRenderer::Impl {
         const uint32_t rows = std::max<uint32_t>(static_cast<uint32_t>(gradients.size()), 1);
         if (rows > limits.maxImageDimension2D) throw Failure{"More gradients than the graphics device takes at once"};
         VkDeviceSize bytes = static_cast<VkDeviceSize>(rows) * kRamp * 4;
-        for (Sent& s : sent) s.at = bytes, bytes += static_cast<VkDeviceSize>(s.w) * s.h * 4;
+        for (Kept& k : kept)
+            if (k.fresh) k.at = bytes, bytes += static_cast<VkDeviceSize>(k.w) * k.h * 4;
         room(staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         auto* to = static_cast<uint8_t*>(staging.bytes);
         std::memset(to, 0, static_cast<size_t>(rows) * kRamp * 4);
@@ -628,8 +668,10 @@ struct GpuRenderer::Impl {
                 px[0] = c.r, px[1] = c.g, px[2] = c.b, px[3] = c.a;
             }
         }
-        for (const Sent& s : sent) {
-            const uint8_t* in = s.from->rgba.data();
+        for (const Kept& s : kept) {
+            if (!s.fresh) continue;
+            const std::shared_ptr<const raster::Raster> from = s.from.lock();   // held: it's there
+            const uint8_t* in = from->rgba.data();
             uint8_t* px = to + s.at;
             for (size_t i = 0, n = static_cast<size_t>(s.w) * s.h; i < n; ++i, in += 4, px += 4) {
                 const uint32_t a = in[3];
@@ -639,13 +681,14 @@ struct GpuRenderer::Impl {
         }
         constexpr VkImageUsageFlags shown = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         make(ramp, kRamp, rows, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, shown, VK_IMAGE_ASPECT_COLOR_BIT);
-        for (Sent& s : sent) make(s.image, s.w, s.h, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, shown, VK_IMAGE_ASPECT_COLOR_BIT);
+        for (Kept& k : kept)
+            if (k.fresh) make(k.image, k.w, k.h, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, shown, VK_IMAGE_ASPECT_COLOR_BIT);
 
         room(vertices, std::max<size_t>(points.size(), 2) * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         if (!points.empty()) std::memcpy(vertices.bytes, points.data(), points.size() * sizeof(float));
         room(back, static_cast<VkDeviceSize>(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 
-        const uint32_t sets_wanted = static_cast<uint32_t>(sent.size() + 1 + targets.size());
+        const uint32_t sets_wanted = static_cast<uint32_t>(kept.size() + 1 + targets.size());
         if (sets_wanted > sets_room) {
             vkDestroyDescriptorPool(device, sets_pool, nullptr);
             sets_pool = VK_NULL_HANDLE, sets_room = 0;
@@ -661,7 +704,8 @@ struct GpuRenderer::Impl {
         const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         check(vkBeginCommandBuffer(commands, &bi), "Starting to draw");
         send(ramp, kRamp, rows, 0);
-        for (const Sent& s : sent) send(s.image, s.w, s.h, s.at);
+        for (const Kept& k : kept)
+            if (k.fresh) send(k.image, k.w, k.h, k.at);
         if (stencil_fresh) move(stencil.image, stencil_aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         stencil_fresh = false;
         for (Target& t : targets) {
@@ -705,7 +749,7 @@ struct GpuRenderer::Impl {
                     vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.ref);
                     vkCmdSetStencilCompareMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.compare);
                     vkCmdSetStencilWriteMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.write);
-                    const VkImageView view = s.layer >= 0 ? targets[static_cast<size_t>(s.layer)].flat.view : s.picture >= 0 ? sent[static_cast<size_t>(s.picture)].image.view : ramp.view;
+                    const VkImageView view = s.layer >= 0 ? targets[static_cast<size_t>(s.layer)].flat.view : s.picture >= 0 ? kept[static_cast<size_t>(s.picture)].image.view : ramp.view;
                     if (const VkDescriptorSet wanted = setFor(view); wanted != set)
                         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &(set = wanted), 0, nullptr);
                     Push push = s.push;
@@ -725,7 +769,10 @@ struct GpuRenderer::Impl {
         const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
         check(vkQueueSubmit(queue, 1, &si, fence), "Sending the drawing");
         check(vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ull), "Waiting for the drawing");
+        for (Kept& k : kept)
+            if (k.fresh) k.fresh = false, ++pictures_sent;
         dropSent();
+        tidyKept();
 
         // Straight again, as a Raster is.
         raster::Raster made;
@@ -777,6 +824,7 @@ bool GpuRenderer::draw(const Drawing& drawing, raster::Raster& out) {
     // Whatever was half done: nothing of it is used again.
     vkDeviceWaitIdle(impl_->device);
     impl_->dropSent();
+    impl_->dropKept();
     return false;
 }
 
@@ -784,5 +832,6 @@ const std::string& GpuRenderer::problem() const noexcept { return impl_->problem
 const std::string& GpuRenderer::deviceName() const noexcept { return impl_->name; }
 bool GpuRenderer::onCpu() const noexcept { return impl_->cpu; }
 int GpuRenderer::samples() const noexcept { return static_cast<int>(impl_->samples); }
+uint64_t GpuRenderer::picturesSent() const noexcept { return impl_->pictures_sent; }
 
 }  // namespace fbx::x2d

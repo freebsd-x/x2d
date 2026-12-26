@@ -255,6 +255,78 @@ TEST(Gpu, PicturesStretchedTurnedTintedAndRepeated) {
     EXPECT_LT(l.mean, 3);
 }
 
+// A picture shown frame after frame goes to the card once; a new one goes; one nobody
+// holds any more is forgotten (and another at its address isn't taken for it).
+TEST(Gpu, APictureIsSentOnceAndKept) {
+    NEEDS_VULKAN();
+    const auto picture = [](uint8_t r, uint8_t g) {
+        auto pic = std::make_shared<Raster>();
+        pic->width = 8, pic->height = 8;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t px[4] = {r, g, 0, 255};
+            pic->rgba.insert(pic->rgba.end(), px, px + 4);
+        }
+        return std::shared_ptr<const Raster>(std::move(pic));
+    };
+    const auto frame = [&](const std::vector<std::shared_ptr<const Raster>>& pics, Raster& out) {
+        Drawing d(64, 32);
+        {
+            Painter p(d);
+            float x = 0;
+            for (const auto& pic : pics) p.drawImage(pic, x, 0, 32, 32), x += 32;
+        }
+        return gpu()->draw(d, out);
+    };
+    auto reds = picture(255, 0);
+    Raster out;
+    const uint64_t before = gpu()->picturesSent();
+    ASSERT_TRUE(frame({reds, reds}, out)) << gpu()->problem();
+    EXPECT_EQ(gpu()->picturesSent(), before + 1) << "twice in a drawing is once";
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(frame({reds}, out));
+    EXPECT_EQ(gpu()->picturesSent(), before + 1) << "and kept for the next";
+    EXPECT_GT(at(out, 10, 10)[0], 250);
+
+    const auto greens = picture(0, 255);
+    ASSERT_TRUE(frame({reds, greens}, out));
+    EXPECT_EQ(gpu()->picturesSent(), before + 2);
+    EXPECT_GT(at(out, 10, 10)[0], 250);
+    EXPECT_GT(at(out, 40, 10)[1], 250);
+
+    // Many come and go: each is shown as itself, whatever address it has.
+    reds.reset();
+    for (int i = 0; i < 20; ++i) {
+        const auto one = picture(static_cast<uint8_t>(i * 10), 255);
+        ASSERT_TRUE(frame({one}, out));
+        ASSERT_EQ(at(out, 10, 10)[0], i * 10) << i;
+    }
+    EXPECT_EQ(gpu()->picturesSent(), before + 22);
+    ASSERT_TRUE(frame({greens}, out));
+    EXPECT_EQ(gpu()->picturesSent(), before + 22) << "still held, still there";
+}
+
+// What a failed drawing leaves is nothing kept: the next goes as if the first.
+TEST(Gpu, AfterAFailureAPictureGoesAgain) {
+    NEEDS_VULKAN();
+    auto pic = std::make_shared<Raster>();
+    pic->width = 2, pic->height = 2, pic->rgba.assign(16, 255);
+    const std::shared_ptr<const Raster> held = pic;
+    const auto frame = [&](uint32_t w, Raster& out) {
+        Drawing d(w, 16);
+        {
+            Painter p(d);
+            p.drawImage(held, 0, 0, 16, 16);
+        }
+        return gpu()->draw(d, out);
+    };
+    Raster out;
+    ASSERT_TRUE(frame(16, out));
+    const uint64_t before = gpu()->picturesSent();
+    EXPECT_FALSE(frame(0, out));
+    ASSERT_TRUE(frame(16, out)) << gpu()->problem();
+    EXPECT_EQ(gpu()->picturesSent(), before + 1);
+    EXPECT_EQ(at(out, 8, 8)[0], 255);
+}
+
 TEST(Gpu, EverythingLooksAsTheProcessorDrawsIt) {
     NEEDS_VULKAN();
     for (const float scale : {1.0f, 2.0f}) {

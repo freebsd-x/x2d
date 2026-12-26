@@ -374,14 +374,26 @@ void Painter::fillRect(float x, float y, float w, float h, const Brush& brush) {
 
 void Painter::drawImage(const raster::Raster& picture, float x, float y, float w, float h, float opacity) {
     if (picture.empty() || !(w > 0) || !(h > 0)) return;
-    const State& st = states_.back();
-    const Matrix to = st.ctm.after(Matrix::translate(x, y).after(
-        Matrix::scaling(w / static_cast<float>(picture.width), h / static_cast<float>(picture.height))));
     if (drawing_) {   // (kept: a copy of the picture, which isn't ours to hold)
-        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::make_shared<const raster::Raster>(picture), .matrix = to, .opacity = opacity});
+        drawImage(std::make_shared<const raster::Raster>(picture), x, y, w, h, opacity);
         return;
     }
-    imageWith(picture, to, opacity, nullptr);
+    imageWith(picture, imageTo(picture, x, y, w, h), opacity, nullptr);
+}
+
+void Painter::drawImage(std::shared_ptr<const raster::Raster> picture, float x, float y, float w, float h, float opacity) {
+    if (!picture || picture->empty() || !(w > 0) || !(h > 0)) return;
+    const Matrix to = imageTo(*picture, x, y, w, h);
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::move(picture), .matrix = to, .opacity = opacity});
+        return;
+    }
+    imageWith(*picture, to, opacity, nullptr);
+}
+
+Matrix Painter::imageTo(const raster::Raster& picture, float x, float y, float w, float h) const {
+    return states_.back().ctm.after(Matrix::translate(x, y).after(
+        Matrix::scaling(w / static_cast<float>(picture.width), h / static_cast<float>(picture.height))));
 }
 
 void Painter::imageWith(const raster::Raster& picture, const Matrix& to, float opacity, const raster::Color* tint) {
