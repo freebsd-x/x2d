@@ -1,6 +1,7 @@
 #pragma once
 
-// A Drawing made into pixels by the graphics card, on Vulkan 1.1.
+// A Drawing made into pixels by the graphics card, on Vulkan (1.0 is enough to draw; drawing
+// straight into a window's picture takes 1.1).
 //
 //   Drawing d(w, h);
 //   { Painter p(d, scale); ... }

@@ -23,7 +23,7 @@ x2d_shaders = []
 foreach s : ['draw.vert', 'draw.frag']
   x2d_shaders += custom_target('x2d_' + s.underscorify(),
     input : 'shaders' / s, output : 'x2d_' + s + '.inc',
-    command : [glslc, '-O', '--target-env=vulkan1.1', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
+    command : [glslc, '-O', '--target-env=vulkan1.0', '-Werror', '-mfmt=c', '@INPUT@', '-o', '@OUTPUT@'])
 endforeach
 libx2d_gpu = static_library('x2d_gpu', 'src/gpu.cc', x2d_shaders,
   include_directories : x2d_inc,

@@ -44,9 +44,9 @@ struct Window {
         for (VkPhysicalDevice d : all) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(d, &p);
-            if (device_name == p.deviceName) physical = d;
+            if (device_name == p.deviceName && p.apiVersion >= VK_API_VERSION_1_1) physical = d;
         }
-        if (!physical) return void(why = "the renderer's device isn't found again");
+        if (!physical) return void(why = "the renderer's device isn't one of Vulkan 1.1");
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> have(n);
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, have.data());

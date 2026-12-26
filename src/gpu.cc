@@ -188,7 +188,6 @@ struct GpuRenderer::Impl {
         for (VkPhysicalDevice d : all) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(d, &p);
-            if (p.apiVersion < VK_API_VERSION_1_1) continue;
             const bool is_cpu = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
             if (options.software && !is_cpu) continue;
             if (physical && (is_cpu || !cpu)) continue;   // the first; a card before the processor
@@ -211,12 +210,17 @@ struct GpuRenderer::Impl {
         std::vector<VkExtensionProperties> extensions(n);
         vkEnumerateDeviceExtensionProperties(physical, nullptr, &n, extensions.data());
         const char* share = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
-        can_share = std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
-        VkPhysicalDeviceIDProperties ids{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 more{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids};
-        vkGetPhysicalDeviceProperties2(physical, &more);
-        std::memcpy(device_uuid.data(), ids.deviceUUID, 16);
-        std::memcpy(driver_uuid.data(), ids.driverUUID, 16);
+        // (Only on Vulkan 1.1: which card it is, and memory of a picture's own, are of 1.1. A
+        // 1.0 device draws, and is read back.)
+        can_share = chosen.apiVersion >= VK_API_VERSION_1_1 &&
+                    std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, share) == 0; });
+        if (can_share) {
+            VkPhysicalDeviceIDProperties ids{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 more{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids};
+            vkGetPhysicalDeviceProperties2(physical, &more);
+            std::memcpy(device_uuid.data(), ids.deviceUUID, 16);
+            std::memcpy(driver_uuid.data(), ids.driverUUID, 16);
+        }
         const VkDeviceCreateInfo di{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
                                     .enabledExtensionCount = can_share ? 1u : 0u, .ppEnabledExtensionNames = &share};
         check(vkCreateDevice(physical, &di, nullptr, &device), "Opening the graphics device");
