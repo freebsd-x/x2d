@@ -9,6 +9,7 @@
 //   p.fill(path, brush);
 //   d.play(canvas);               // or GpuRenderer::draw(d, ...)
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,7 +30,8 @@ public:
         enum class Kind : uint8_t {
             Fill,         // contours by even_odd, with paint
             Pattern,      // contours by even_odd, with picture laid side by side through matrix
-            Image,        // picture through matrix, opacity; tint (if any) in place of its colour
+            Image,        // picture through matrix, opacity; tint (if any) in place of its colour;
+                          // only its `part` (x, y, width, height in its pixels) if that has a width
             Clip,         // from now only inside contours (and inside what it was clipped to)
             Unclip,       // the last `count` clips are no more
             BeginLayer,   // what follows is put down as one at EndLayer, `opacity` see-through
@@ -45,6 +47,7 @@ public:
         float opacity = 1;
         std::optional<raster::Color> tint;
         uint32_t count = 0;
+        std::array<uint32_t, 4> part{};
     };
     [[nodiscard]] const std::vector<Op>& ops() const noexcept { return ops_; }
     [[nodiscard]] bool empty() const noexcept { return ops_.empty(); }

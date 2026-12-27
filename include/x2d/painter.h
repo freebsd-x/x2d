@@ -13,6 +13,7 @@
 //   line.moveTo(0, 40).cubicTo(20, 0, 40, 80, 60, 40);
 //   p.stroke(line, Color{0, 0.38f, 0.87f}, {.width = 2, .cap = Cap::Round});
 
+#include <array>
 #include <concepts>
 #include <cstdint>
 #include <memory>
@@ -96,6 +97,11 @@ struct Stroke {
     float dash_offset = 0;
 };
 
+// A rectangle: its top left corner and its size.
+struct Rect {
+    float x = 0, y = 0, w = 0, h = 0;
+};
+
 // What a shape is filled or stroked with: one colour, a gradient along a line or round a
 // point (in the coordinates the shape is drawn in), or a picture repeated as a pattern.
 class Brush {
@@ -165,6 +171,10 @@ public:
     // The same, of a picture held by both: into a Drawing it isn't copied, and the graphics
     // card keeps it from one frame to the next. It mustn't be changed once drawn.
     void drawImage(std::shared_ptr<const raster::Raster> picture, float x, float y, float w, float h, float opacity = 1);
+    // A part of a picture (`source`, in the picture's pixels: whole ones, kept within it)
+    // stretched over `to`: one cell of a sheet of sprites, the sheet staying one picture on
+    // the graphics card. Nothing of the cells beside it is drawn, also when stretched.
+    void drawImage(std::shared_ptr<const raster::Raster> picture, const Rect& source, const Rect& to, float opacity = 1);
     // Every pixel see-through again (the clip left aside).
     void clear();
 
@@ -183,6 +193,7 @@ private:
     void narrow(const raster::Contours& device, bool even_odd);
     // What every call comes down to, in the picture's pixels.
     void fillWith(const raster::Contours& device, bool even_odd, const raster::Paint& paint);
+    void partWith(const raster::Raster& picture, const std::array<uint32_t, 4>& part, const raster::Matrix& to, float opacity);
     void patternWith(const raster::Contours& device, bool even_odd, const raster::Raster& picture, const raster::Matrix& tile);
     void imageWith(const raster::Raster& picture, const raster::Matrix& to, float opacity, const raster::Color* tint);
     [[nodiscard]] raster::Matrix imageTo(const raster::Raster& picture, float x, float y, float w, float h) const;

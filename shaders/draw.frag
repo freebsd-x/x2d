@@ -4,9 +4,10 @@
 layout(push_constant) uniform Push {
     vec2 size;      // of the picture
     uint kind;      // 0 a colour, 1 along a line, 2 round a point, 3 a picture, 4 a picture's
-                    // alpha in one colour (text), 5 a layer, 6 a picture side by side
+                    // alpha in one colour (text), 5 a layer, 6 a picture side by side,
+                    // 7 a part of a picture
     float opacity;
-    vec4 color;     // straight
+    vec4 color;     // straight. 7: the part's first pixel's middle, and its last's
     vec4 m0;        // from the picture's pixels to the paint's own: x = dot(m0.xyz, (px, py, 1));
     vec4 m1;        // and y. m0.w: the gradient's row in the ramp
     vec4 g;         // 1: from x, y to x, y. 2: centre x, y, radius. 3, 4, 6: 1 / the picture's size
@@ -32,6 +33,12 @@ void main() {
         const vec2 size = 1.0 / pc.g.xy;
         const vec2 q = clamp(fract(p * pc.g.xy) * size, vec2(0.5), size - 0.5);
         o = texture(pic, q * pc.g.xy) * pc.opacity;
+        return;
+    }
+    if (pc.kind == 7u) {
+        // A part of a picture: nothing of what lies beside it (color: its first and last
+        // pixels' middles).
+        o = texture(pic, clamp(p, pc.color.xy, pc.color.zw) * pc.g.xy) * pc.opacity;
         return;
     }
     if (pc.kind == 4u) {

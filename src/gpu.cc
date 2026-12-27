@@ -49,7 +49,7 @@ struct Push {
     float g[4] = {0, 0, 0, 0};
 };
 static_assert(sizeof(Push) == 80, "as the shaders have it");
-enum Kind : uint32_t { kColour = 0, kLinear = 1, kRadial = 2, kPicture = 3, kTinted = 4, kLayer = 5, kSideBySide = 6 };
+enum Kind : uint32_t { kColour = 0, kLinear = 1, kRadial = 2, kPicture = 3, kTinted = 4, kLayer = 5, kSideBySide = 6, kPart = 7 };
 
 enum Pipe : uint8_t { kFan, kFanEvenOdd, kCover, kPlain, kClip, kPipes };
 constexpr uint8_t kClipBit = 0x80, kCount = 0x7F;
@@ -722,7 +722,12 @@ struct GpuRenderer::Impl {
                     const auto back = op.matrix.inverse();
                     if (!fits(op.picture.get()) || !back) break;
                     const float w = static_cast<float>(op.picture->width), h = static_cast<float>(op.picture->height);
-                    const raster::Point a = op.matrix.apply({0, 0}), b = op.matrix.apply({w, 0}), c = op.matrix.apply({w, h}), e = op.matrix.apply({0, h});
+                    // (A part of it: that part's corners, and in the shader no further than its edge.)
+                    const bool part = op.part[2] > 0;
+                    const float px0 = part ? static_cast<float>(op.part[0]) : 0, py0 = part ? static_cast<float>(op.part[1]) : 0;
+                    const float px1 = part ? std::min(w, px0 + static_cast<float>(op.part[2])) : w, py1 = part ? std::min(h, py0 + static_cast<float>(op.part[3])) : h;
+                    if (!(px1 > px0) || !(py1 > py0)) break;
+                    const raster::Point a = op.matrix.apply({px0, py0}), b = op.matrix.apply({px1, py0}), c = op.matrix.apply({px1, py1}), e = op.matrix.apply({px0, py1});
                     if (!std::isfinite(a.x + a.y + b.x + b.y + c.x + c.y + e.x + e.y)) break;
                     const uint32_t first = vertex();
                     point(a.x, a.y), point(b.x, b.y), point(c.x, c.y);
@@ -731,6 +736,7 @@ struct GpuRenderer::Impl {
                     from(s.push, *back);
                     s.push.kind = op.tint ? kTinted : kPicture;
                     if (op.tint) s.push.color[0] = op.tint->r / 255.0f, s.push.color[1] = op.tint->g / 255.0f, s.push.color[2] = op.tint->b / 255.0f, s.push.color[3] = 1;
+                    else if (part) s.push.kind = kPart, s.push.color[0] = px0 + 0.5f, s.push.color[1] = py0 + 0.5f, s.push.color[2] = px1 - 0.5f, s.push.color[3] = py1 - 0.5f;
                     s.push.opacity = op.opacity;
                     s.push.g[0] = 1 / w, s.push.g[1] = 1 / h;
                     s.picture = pictureOf(op.picture);

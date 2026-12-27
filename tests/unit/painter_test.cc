@@ -185,6 +185,45 @@ TEST(Painter, APictureStretchedThroughAClip) {
     EXPECT_TRUE(at(c, 35, 20).a == 0);
 }
 
+// A part of a picture: that cell alone, stretched, and nothing of the cells beside it.
+TEST(Painter, APartOfAPicture) {
+    // A sheet of four cells, 8 by 8 each: red, green over blue, white.
+    auto sheet = std::make_shared<Raster>();
+    sheet->width = 16, sheet->height = 16;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            const int cell = (y / 8) * 2 + x / 8;
+            const uint8_t px[4] = {static_cast<uint8_t>(cell == 0 || cell == 3 ? 255 : 0), static_cast<uint8_t>(cell == 1 || cell == 3 ? 255 : 0),
+                                   static_cast<uint8_t>(cell >= 2 ? 255 : 0), 255};
+            sheet->rgba.insert(sheet->rgba.end(), px, px + 4);
+        }
+    Canvas c(100, 50);
+    Painter p(c);
+    p.drawImage(sheet, {8, 0, 8, 8}, {10, 5, 40, 40});    // the green cell, five times its size
+    p.drawImage(sheet, {0, 8, 8, 8}, {60, 5, 8, 8}, 0.5f);   // the blue one, as it is, half there
+    for (int x : {10, 11, 30, 48, 49})
+        for (int y : {5, 6, 25, 43, 44}) {
+            EXPECT_EQ(at(c, x, y).g, 255) << x << "," << y;
+            EXPECT_EQ(at(c, x, y).r, 0) << "the red cell beside it, at " << x << "," << y;
+            EXPECT_EQ(at(c, x, y).b, 0) << "the white cell under it, at " << x << "," << y;
+        }
+    EXPECT_EQ(at(c, 9, 25).a, 0);
+    EXPECT_EQ(at(c, 50, 25).a, 0);
+    EXPECT_NEAR(at(c, 63, 9).a, 128, 2);
+    EXPECT_EQ(at(c, 68, 9).a, 0);
+
+    // Past the picture's edge: what there is of it. Nothing at all: nothing.
+    Canvas d(40, 40);
+    Painter q(d);
+    q.drawImage(sheet, {12, 12, 100, 100}, {0, 0, 20, 20});   // (4 by 4 of the white cell)
+    EXPECT_EQ(at(d, 10, 10).r, 255);
+    EXPECT_EQ(at(d, 10, 10).g, 255);
+    q.drawImage(sheet, {40, 40, 8, 8}, {20, 20, 10, 10});
+    q.drawImage(sheet, {0, 0, 0, 8}, {20, 20, 10, 10});
+    q.drawImage(nullptr, {0, 0, 8, 8}, {20, 20, 10, 10});
+    EXPECT_EQ(at(d, 25, 25).a, 0);
+}
+
 // Curves and arcs end where they say; a rounded rectangle's corner is cut.
 TEST(Painter, CurvesArcsAndRoundedCorners) {
     Path q;

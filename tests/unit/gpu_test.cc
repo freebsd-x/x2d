@@ -350,6 +350,42 @@ TEST(Gpu, GradientsAlongALineAndRoundAPoint) {
     EXPECT_LE(l.most, 4) << "a ramp of 256 colours, not worked out pixel by pixel";
 }
 
+// A part of a picture, by the card as by the processor: one cell of a sheet, stretched and
+// turned, with nothing of the cells beside it at its edges.
+TEST(Gpu, APartOfAPicture) {
+    NEEDS_VULKAN();
+    // A sheet of four cells, 8 by 8 each: red, green over blue, white.
+    auto sheet = std::make_shared<Raster>();
+    sheet->width = 16, sheet->height = 16;
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            const int cell = (y / 8) * 2 + x / 8;
+            const uint8_t px[4] = {static_cast<uint8_t>(cell == 0 || cell == 3 ? 255 : 0), static_cast<uint8_t>(cell == 1 || cell == 3 ? 255 : 0),
+                                   static_cast<uint8_t>(cell >= 2 ? 255 : 0), 255};
+            sheet->rgba.insert(sheet->rgba.end(), px, px + 4);
+        }
+    const Both b = both(160, 80, [&](Painter& p) {
+        p.drawImage(sheet, {8, 0, 8, 8}, {10, 10, 60, 60});
+        p.drawImage(sheet, {0, 8, 8, 8}, {80, 4, 8, 8}, 0.5f);
+        p.translate(120, 40);
+        p.rotate(0.5f);
+        p.drawImage(sheet, {8, 8, 8, 8}, {-15, -15, 30, 30});
+    });
+    ASSERT_TRUE(b.drawn) << b.problem;
+    for (int x : {11, 40, 68})
+        for (int y : {11, 40, 68}) {
+            EXPECT_GT(at(b.card, x, y)[1], 250) << x << "," << y;
+            EXPECT_LT(at(b.card, x, y)[0], 5) << "the red cell beside it, at " << x << "," << y;
+            EXPECT_LT(at(b.card, x, y)[2], 5) << "the white cell under it, at " << x << "," << y;
+        }
+    EXPECT_EQ(at(b.card, 5, 40)[3], 0);
+    EXPECT_EQ(at(b.card, 74, 40)[3], 0);
+    EXPECT_NEAR(at(b.card, 84, 8)[3], 128, 2);
+    EXPECT_GT(at(b.card, 120, 40)[0], 250);
+    const Likeness l = compare(b.cpu, b.card);
+    EXPECT_LT(l.far, 0.02) << "most " << l.most;
+}
+
 TEST(Gpu, PicturesStretchedTurnedTintedAndRepeated) {
     NEEDS_VULKAN();
     auto pic = std::make_shared<Raster>();

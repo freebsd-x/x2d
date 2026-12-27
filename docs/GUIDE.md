@@ -114,6 +114,7 @@ painter.drawText("42 %", x, baseline, textSize(TextRole::Body), Color{0, 0, 0});
 const auto size = Painter::measureText("42 %", 14);      // width, ascent, descent
 painter.drawImage(picture, x, y, w, h, /*opacity=*/1);   // an fbx::raster::Raster, stretched
 painter.drawImage(held, x, y, w, h);                     // a std::shared_ptr<const Raster>
+painter.drawImage(sheet, {sx, sy, sw, sh}, {x, y, w, h});   // a part of one: a cell of a sprite sheet
 ```
 
 A picture you draw again and again is best given as a `shared_ptr`: it is not copied,

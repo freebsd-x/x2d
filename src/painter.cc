@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace fbx::x2d {
 
@@ -406,6 +407,39 @@ void Painter::drawImage(std::shared_ptr<const raster::Raster> picture, float x, 
     imageWith(*picture, to, opacity, nullptr);
 }
 
+void Painter::drawImage(std::shared_ptr<const raster::Raster> picture, const Rect& source, const Rect& to, float opacity) {
+    if (!picture || picture->empty() || !(to.w > 0) || !(to.h > 0)) return;
+    // The part in whole pixels, within the picture.
+    const float pw = static_cast<float>(picture->width), ph = static_cast<float>(picture->height);
+    if (!std::isfinite(source.x + source.y + source.w + source.h)) return;
+    const float x0 = std::clamp(std::round(source.x), 0.0f, pw), y0 = std::clamp(std::round(source.y), 0.0f, ph);
+    const float x1 = std::clamp(std::round(source.x + source.w), 0.0f, pw), y1 = std::clamp(std::round(source.y + source.h), 0.0f, ph);
+    if (!(x1 > x0) || !(y1 > y0)) return;
+    const std::array<uint32_t, 4> part{static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
+    // (From the whole picture's pixels to the canvas: the part's corner comes to `to`'s.)
+    const Matrix m = states_.back().ctm.after(Matrix::translate(to.x, to.y).after(
+        Matrix::scaling(to.w / (x1 - x0), to.h / (y1 - y0)).after(Matrix::translate(-x0, -y0))));
+    if (drawing_) {
+        drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Image, .picture = std::move(picture), .matrix = m, .opacity = opacity, .part = part});
+        return;
+    }
+    partWith(*picture, part, m, opacity);
+}
+
+void Painter::partWith(const raster::Raster& picture, const std::array<uint32_t, 4>& part, const Matrix& to, float opacity) {
+    // By the processor: the part cut out, and drawn as a picture of its own.
+    if (part[0] >= picture.width || part[1] >= picture.height) return;
+    raster::Raster cut;
+    cut.width = std::min(part[2], picture.width - part[0]), cut.height = std::min(part[3], picture.height - part[1]);
+    cut.tainted = picture.tainted;
+    if (cut.empty() || picture.rgba.size() < static_cast<size_t>(picture.width) * picture.height * 4) return;
+    cut.rgba.resize(static_cast<size_t>(cut.width) * cut.height * 4);
+    for (uint32_t y = 0; y < cut.height; ++y)
+        std::memcpy(&cut.rgba[static_cast<size_t>(y) * cut.width * 4],
+                    &picture.rgba[(static_cast<size_t>(part[1] + y) * picture.width + part[0]) * 4], static_cast<size_t>(cut.width) * 4);
+    imageWith(cut, to.after(Matrix::translate(static_cast<float>(part[0]), static_cast<float>(part[1]))), opacity, nullptr);
+}
+
 Matrix Painter::imageTo(const raster::Raster& picture, float x, float y, float w, float h) const {
     return states_.back().ctm.after(Matrix::translate(x, y).after(
         Matrix::scaling(w / static_cast<float>(picture.width), h / static_cast<float>(picture.height))));
@@ -440,7 +474,8 @@ void Drawing::play(Canvas& canvas) const {
             if (op.picture) p.patternWith(op.contours, op.even_odd, *op.picture, op.matrix);
             break;
         case Op::Kind::Image:
-            if (op.picture) p.imageWith(*op.picture, op.matrix, op.opacity, op.tint ? &*op.tint : nullptr);
+            if (op.picture && op.part[2]) p.partWith(*op.picture, op.part, op.matrix, op.opacity);
+            else if (op.picture) p.imageWith(*op.picture, op.matrix, op.opacity, op.tint ? &*op.tint : nullptr);
             break;
         case Op::Kind::Clip:
             p.states_.push_back(p.states_.back());
