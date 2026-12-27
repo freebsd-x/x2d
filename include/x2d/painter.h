@@ -179,7 +179,7 @@ private:
         float opacity = 1;
     };
     [[nodiscard]] raster::Canvas& target() noexcept;
-    void paint(const raster::Contours& device, bool even_odd, const Brush& brush);
+    void paint(raster::Contours device, bool even_odd, const Brush& brush);
     void narrow(const raster::Contours& device, bool even_odd);
     // What every call comes down to, in the picture's pixels.
     void fillWith(const raster::Contours& device, bool even_odd, const raster::Paint& paint);

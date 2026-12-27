@@ -260,6 +260,12 @@ void Painter::narrow(const Contours& device, bool even_odd) {
     states_.back().mask = std::make_shared<const Canvas>(std::move(cover));
 }
 
+// As raster::transformed(), in the contours themselves.
+static void place(Contours& contours, const Matrix& m) {
+    for (auto& c : contours)
+        for (raster::Point& p : c) p = m.apply(p);
+}
+
 void Painter::clip(const Path& path, bool even_odd) {
     const Matrix& m = states_.back().ctm;
     Contours device;
@@ -289,7 +295,7 @@ void Painter::endLayer() {
     target().composite(*top.canvas, top.opacity);
 }
 
-void Painter::paint(const Contours& device, bool even_odd, const Brush& brush) {
+void Painter::paint(Contours device, bool even_odd, const Brush& brush) {
     if (device.empty()) return;
     const State& st = states_.back();
     raster::Paint paint;
@@ -300,14 +306,14 @@ void Painter::paint(const Contours& device, bool even_odd, const Brush& brush) {
         paint.gradient = std::move(g);
     }
     if (!brush.picture_) {
-        if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Fill, .even_odd = even_odd, .contours = device, .paint = std::move(paint)});
+        if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Fill, .even_odd = even_odd, .contours = std::move(device), .paint = std::move(paint)});
         else fillWith(device, even_odd, paint);
         return;
     }
     // A pattern: the picture laid side by side under the shape, kept where the shape is.
     if (brush.picture_->empty() || !(brush.psize_ > 0)) return;
     const Matrix tile = st.ctm.after(Matrix::translate(brush.px_, brush.py_).after(Matrix::scaling(brush.psize_, brush.psize_)));
-    if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Pattern, .even_odd = even_odd, .contours = device, .picture = brush.picture_, .matrix = tile});
+    if (drawing_) drawing_->ops_.push_back({.kind = Drawing::Op::Kind::Pattern, .even_odd = even_odd, .contours = std::move(device), .picture = brush.picture_, .matrix = tile});
     else patternWith(device, even_odd, *brush.picture_, tile);
 }
 
@@ -345,11 +351,19 @@ void Painter::patternWith(const Contours& device, bool even_odd, const raster::R
     target().composite(drawn, 1.0f, &cover);
 }
 
+// A path's pieces as contours where the picture has them. (They are handed on, not copied:
+// a frame of many shapes is mostly this.)
+static Contours placed(std::vector<Path::Piece> pieces, const Matrix& m) {
+    Contours shape;
+    shape.reserve(pieces.size());
+    for (auto& piece : pieces) shape.push_back(std::move(piece.points));
+    place(shape, m);
+    return shape;
+}
+
 void Painter::fill(const Path& path, const Brush& brush, bool even_odd) {
     const Matrix& m = states_.back().ctm;
-    Contours shape;
-    for (const auto& piece : path.flattened(m.scale())) shape.push_back(piece.points);
-    paint(raster::transformed(shape, m), even_odd, brush);
+    paint(placed(path.flattened(m.scale()), m), even_odd, brush);
 }
 
 void Painter::stroke(const Path& path, const Brush& brush, const Stroke& style) {
@@ -367,7 +381,8 @@ void Painter::stroke(const Path& path, const Brush& brush, const Stroke& style) 
             for (auto& c : raster::strokeOutline(dash, false, how, scale)) outline.push_back(std::move(c));
     }
     // (Outlined before it's transformed: a line stretched one way is thicker that way.)
-    paint(raster::transformed(outline, m), false, brush);
+    place(outline, m);
+    paint(std::move(outline), false, brush);
 }
 
 void Painter::fillRect(float x, float y, float w, float h, const Brush& brush) { fill(Path().rect(x, y, w, h), brush); }
