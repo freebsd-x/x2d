@@ -43,13 +43,16 @@ void scene(Painter& p, float w, float h, float t) {
 
 struct Timing {
     double record = 0, draw = 0;   // ms a frame
+    double waited = -1;            // of draw: waiting for the device (-1: not a device's)
     bool ok = false;
 };
 
 void say(const char* what, const Timing& t) {
     if (!t.ok) return;
     const double all = t.record + t.draw;
-    std::printf("%-44s %7.2f ms a frame (%6.1f a second); of it recording %.2f ms\n", what, all, 1000.0 / all, t.record);
+    std::printf("%-44s %7.2f ms a frame (%6.1f a second); of it recording %.2f ms", what, all, 1000.0 / all, t.record);
+    if (t.waited >= 0) std::printf(", getting it ready %.2f ms, the device %.2f ms", t.draw - t.waited, t.waited);
+    std::printf("\n");
 }
 
 }  // namespace
@@ -72,8 +75,9 @@ int main(int argc, char** argv) {
     if (!w || !h || w > 8192 || h > 8192) return std::fprintf(stderr, "x2d_bench: a size from 1x1 to 8192x8192\n"), 2;
     using Clock = std::chrono::steady_clock;
     const auto ms = [](Clock::duration t) { return std::chrono::duration<double, std::milli>(t).count(); };
-    const auto run = [&](const auto& draw) {
+    const auto run = [&](const auto& draw, const GpuRenderer* device = nullptr) {
         Timing t;
+        double waited_before = 0;
         Drawing d(w, h);
         Clock::duration record{}, drawing{};
         for (int f = -1; f < frames; ++f) {   // (the first isn't counted: it makes its pictures)
@@ -84,10 +88,12 @@ int main(int argc, char** argv) {
                 scene(p, static_cast<float>(w), static_cast<float>(h), static_cast<float>(f) / 60.0f);
             }
             const auto t1 = Clock::now();
+            if (f == 0 && device) waited_before = device->waitedMs();
             if (!draw(d)) return t;
             if (f >= 0) record += t1 - t0, drawing += Clock::now() - t1;
         }
         t.record = ms(record) / frames, t.draw = ms(drawing) / frames, t.ok = true;
+        if (device) t.waited = (device->waitedMs() - waited_before) / frames;
         return t;
     };
 
@@ -102,7 +108,7 @@ int main(int argc, char** argv) {
         if (!made) return std::printf("no graphics device: %s\n", made.error().c_str()), 1;
         GpuRenderer& gpu = **made;
         std::printf("device: %s%s, %d samples a pixel\n", gpu.deviceName().c_str(), gpu.onCpu() ? " (the processor: no card is used)" : "", gpu.samples());
-        const Timing back = run([&](const Drawing& d) { return gpu.draw(d, by_card); });
+        const Timing back = run([&](const Drawing& d) { return gpu.draw(d, by_card); }, &gpu);
         if (!back.ok) std::printf("the card, read back: FAILED: %s\n", gpu.problem().c_str()), result = 1;
         say("the card, read back", back);
 
@@ -111,7 +117,7 @@ int main(int argc, char** argv) {
             std::printf("the card, into a shared picture: not tried: %s\n", window.why.c_str());
         } else if (const auto surface = gpu.open(window.shared)) {
             window.shared.fd = -1;
-            const Timing shared = run([&](const Drawing& d) { return gpu.draw(d, *surface); });
+            const Timing shared = run([&](const Drawing& d) { return gpu.draw(d, *surface); }, &gpu);
             if (!shared.ok) std::printf("the card, into a shared picture: FAILED: %s\n", gpu.problem().c_str()), result = 1;
             say("the card, into a shared picture (no copy)", shared);
             if (shared.ok) {   // the window sees what was read back (but premultiplied)?

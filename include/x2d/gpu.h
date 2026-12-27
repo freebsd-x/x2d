@@ -69,6 +69,9 @@ public:
     // once: it is kept there while anyone holds it (so a picture, once drawn, mustn't be
     // changed: make another).
     [[nodiscard]] uint64_t picturesSent() const noexcept;
+    // For measuring: the milliseconds, of all drawings so far, spent waiting for the device
+    // to finish. The rest of a drawing's time is this library's own work on the processor.
+    [[nodiscard]] double waitedMs() const noexcept;
 
 private:
     struct Impl;

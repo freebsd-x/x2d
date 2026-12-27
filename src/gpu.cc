@@ -8,6 +8,7 @@
 
 #include "x2d/gpu.h"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -149,6 +150,7 @@ struct GpuRenderer::Impl {
     std::vector<Kept> kept;
     std::vector<std::shared_ptr<const raster::Raster>> held;   // this draw's, so none goes away under it
     uint64_t draws = 0, pictures_sent = 0;
+    double waited_ms = 0;
     std::vector<const raster::GradientPaint*> gradients;
     Image ramp;
     std::map<VkImageView, VkDescriptorSet> sets;
@@ -869,8 +871,10 @@ struct GpuRenderer::Impl {
         check(vkEndCommandBuffer(commands), "Ending the drawing");
         check(vkResetFences(device, 1, &fence), "Getting ready");
         const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
+        const auto sent = std::chrono::steady_clock::now();
         check(vkQueueSubmit(queue, 1, &si, fence), "Sending the drawing");
         check(vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ull), "Waiting for the drawing");
+        waited_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sent).count();
         for (Kept& k : kept)
             if (k.fresh) k.fresh = false, ++pictures_sent;
         dropSent();
@@ -1003,6 +1007,7 @@ const std::string& GpuRenderer::deviceName() const noexcept { return impl_->name
 bool GpuRenderer::onCpu() const noexcept { return impl_->cpu; }
 int GpuRenderer::samples() const noexcept { return static_cast<int>(impl_->samples); }
 uint64_t GpuRenderer::picturesSent() const noexcept { return impl_->pictures_sent; }
+double GpuRenderer::waitedMs() const noexcept { return impl_->waited_ms; }
 
 std::unique_ptr<Renderer> bestRenderer() {
     if (auto card = GpuRenderer::create(); card && !(*card)->onCpu()) return std::move(*card);
