@@ -225,6 +225,69 @@ TEST(Gpu, ALayerFadesAsOne) {
     EXPECT_LE(compare(b.cpu, b.card).most, 2);
 }
 
+// A layer is drawn only where its clip lets it show. What comes of it is the same.
+TEST(Gpu, ALayerInAClipIsDrawnOnlyThere) {
+    NEEDS_VULKAN();
+    const Both b = both(200, 160, [](Painter& p) {
+        p.fillRect(0, 0, 200, 160, Color{1, 1, 1, 1});
+        p.fillRect(5, 5, 30, 30, blue);
+        p.save();
+        p.clip(Path().roundedRect(40, 30, 120, 90, 16));
+        p.beginLayer(0.75f);
+        p.fillRect(0, 0, 200, 160, red);            // far beyond the clip
+        p.fill(Path().circle(100, 75, 30), green);
+        p.save();
+        p.clip(Path().rect(60, 40, 50, 100));       // a clip of the layer's own, made and taken away
+        p.fillRect(0, 0, 200, 160, blue);
+        p.restore();
+        p.beginLayer(0.5f);                         // one in another, in a narrower clip yet
+        p.fillRect(120, 0, 80, 160, Color{0, 0, 0, 1});
+        p.endLayer();
+        p.fill(Path().circle(150, 110, 20), green); // the first clip holds again
+        p.endLayer();
+        p.restore();
+        p.fill(Path().circle(170, 20, 15), green);  // nothing clips any more
+        p.fillRect(0, 140, 200, 20, blue);
+    });
+    ASSERT_TRUE(b.drawn) << b.problem;
+    save(b.card, "layer-in-clip");
+    EXPECT_EQ(at(b.card, 20, 80)[1], 255) << "white outside the clip";
+    EXPECT_NEAR(at(b.card, 50, 100)[1], 64, 2) << "red, three quarters, where only the layer is";
+    EXPECT_EQ(at(b.card, 100, 150)[2], 255) << "drawn after it, below it";
+    EXPECT_EQ(at(b.card, 170, 20)[1], 255);
+    EXPECT_LE(compare(b.cpu, b.card).most, 64) << "smoothed edges differ a little, as without a layer";
+    EXPECT_LT(compare(b.cpu, b.card).far, 0.001);
+    EXPECT_LT(compare(b.cpu, b.card).mean, 0.5);
+}
+
+// Clips taken away in a layer that were there before it, and a layer nothing of which can show.
+TEST(Gpu, LayersAndClipsThatDontPair) {
+    NEEDS_VULKAN();
+    const Both b = both(120, 120, [](Painter& p) {
+        p.fillRect(0, 0, 120, 120, Color{1, 1, 1, 1});
+        p.save();
+        p.clip(Path().rect(10, 10, 50, 50));
+        p.beginLayer(0.5f);
+        p.fillRect(0, 0, 120, 120, red);
+        p.restore();                                // the clip goes while the layer is open
+        p.endLayer();
+        p.fillRect(70, 70, 40, 40, blue);           // and nothing clips this
+        p.save();
+        p.clip(Path().rect(200, 200, 10, 10));      // outside the picture
+        p.beginLayer(0.5f);
+        p.fillRect(0, 0, 120, 120, green);
+        p.endLayer();
+        p.restore();
+        p.fillRect(0, 100, 30, 20, green);
+    });
+    ASSERT_TRUE(b.drawn) << b.problem;
+    EXPECT_EQ(at(b.card, 90, 90)[2], 255);
+    EXPECT_EQ(at(b.card, 90, 90)[0], 0);
+    EXPECT_EQ(at(b.card, 10, 110)[1], 255);
+    EXPECT_NEAR(at(b.card, 30, 30)[1], 128, 2);
+    EXPECT_EQ(at(b.card, 90, 30)[1], 255) << "the layer was begun in the clip: it shows only there";
+}
+
 TEST(Gpu, GradientsAlongALineAndRoundAPoint) {
     NEEDS_VULKAN();
     const Both b = both(200, 100, [](Painter& p) {

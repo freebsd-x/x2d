@@ -64,6 +64,7 @@ struct Step {
     int layer = -1;      // or which target's picture
     int row = -1;        // its gradient's row in the ramp
     uint32_t target = 0;
+    uint32_t area[4] = {0, 0, 0, 0};   // of a Target: the part of it that is drawn in (x, y, wide, high)
     Push push;
 };
 
@@ -578,9 +579,9 @@ struct GpuRenderer::Impl {
         return r && !r->empty() && r->width <= limits.maxImageDimension2D && r->height <= limits.maxImageDimension2D &&
                r->rgba.size() >= static_cast<size_t>(r->width) * r->height * 4;
     }
-    void clipTo(const Drawing::Op& op) {
-        float box[4];
-        count(op.contours, op.even_odd, box);   // (nothing of it in the picture: nothing is inside)
+    // box: what it lies in (nothing, if nothing of it is in the picture).
+    void clipTo(const Drawing::Op& op, float box[4]) {
+        if (!count(op.contours, op.even_odd, box)) box[0] = box[1] = box[2] = box[3] = 0;   // (nothing is inside)
         const uint32_t first = vertex();
         quad(0, 0, static_cast<float>(width_now), static_cast<float>(height_now));
         // Inside the clip still where it was and the count says so; the count back to nothing.
@@ -593,19 +594,48 @@ struct GpuRenderer::Impl {
         gradients.clear();
         width_now = d.width(), height_now = d.height();
         targets_wanted = 1;
-        std::vector<const Drawing::Op*> clips;
-        std::vector<std::pair<uint32_t, float>> layers;   // which target, how see-through
-        const auto target = [&] { return layers.empty() ? 0u : layers.back().first; };
+        struct Clipped {
+            const Drawing::Op* op;
+            float box[4];
+        };
+        std::vector<Clipped> clips;
+        // A layer is drawn only where it can show: in what the clips there were when it began
+        // leave of the layer it is in. (The counts are one picture for all layers: a clip is
+        // made, and taken away, only in the part the layer of the moment draws in.)
+        struct Layer {
+            uint32_t target;
+            float opacity;
+            uint32_t area[4];
+            size_t clips;          // how many there were when it began
+            bool unsettled = false;   // clips from before it were taken away in it, or its own were left
+        };
+        std::vector<Layer> layers;
+        const uint32_t whole[4] = {0, 0, width_now, height_now};
+        const auto target = [&] { return layers.empty() ? 0u : layers.back().target; };
+        const auto toTarget = [&] {
+            Step s{.what = Step::What::Target, .target = target()};
+            std::copy_n(layers.empty() ? whole : layers.back().area, 4, s.area);
+            steps.push_back(s);
+        };
+        const auto clipAgain = [&] {
+            steps.push_back({.what = Step::What::ClearStencil});
+            float box[4];
+            for (const Clipped& c : clips) clipTo(*c.op, box);
+        };
         const auto endLayer = [&] {
-            const auto [which, opacity] = layers.back();
+            const Layer l = layers.back();
             layers.pop_back();
-            steps.push_back({.what = Step::What::Target, .target = target()});
+            toTarget();
+            if (l.unsettled || clips.size() != l.clips) {
+                clipAgain();
+                if (!layers.empty()) layers.back().unsettled = true;
+            }
             const uint32_t first = vertex();
-            quad(0, 0, static_cast<float>(width_now), static_cast<float>(height_now));
+            quad(static_cast<float>(l.area[0]), static_cast<float>(l.area[1]), static_cast<float>(l.area[0] + l.area[2]), static_cast<float>(l.area[1] + l.area[3]));
             Step& s = add(kPlain, first, 0, 0, 0);   // (what's in it was clipped as it was drawn)
-            s.layer = static_cast<int>(which);
+            s.layer = static_cast<int>(l.target);
             s.push.kind = kLayer;
-            s.push.opacity = opacity;
+            s.push.opacity = l.opacity;
         };
         steps.push_back({.what = Step::What::ClearColour});
         steps.push_back({.what = Step::What::ClearStencil});
@@ -666,21 +696,34 @@ struct GpuRenderer::Impl {
                     break;
                 }
                 case K::Clip:
-                    clips.push_back(&op);
-                    clipTo(op);
+                    clips.push_back({&op, {}});
+                    clipTo(op, clips.back().box);
                     break;
                 case K::Unclip:
                     // A wider clip again: from nothing clipped, the ones that are left.
                     for (uint32_t i = 0; i < op.count && !clips.empty(); ++i) clips.pop_back();
-                    steps.push_back({.what = Step::What::ClearStencil});
-                    for (const Drawing::Op* c : clips) clipTo(*c);
+                    for (Layer& l : layers)
+                        if (clips.size() < l.clips) l.unsettled = true;
+                    clipAgain();
                     break;
-                case K::BeginLayer:
-                    layers.emplace_back(static_cast<uint32_t>(layers.size() + 1), op.opacity);
+                case K::BeginLayer: {
+                    Layer l{.target = static_cast<uint32_t>(layers.size() + 1), .opacity = op.opacity, .clips = clips.size()};
+                    float x0 = 0, y0 = 0, x1 = static_cast<float>(width_now), y1 = static_cast<float>(height_now);
+                    if (!layers.empty()) {
+                        const uint32_t* a = layers.back().area;
+                        x0 = static_cast<float>(a[0]), y0 = static_cast<float>(a[1]), x1 = static_cast<float>(a[0] + a[2]), y1 = static_cast<float>(a[1] + a[3]);
+                    }
+                    for (const Clipped& c : clips) x0 = std::max(x0, c.box[0]), y0 = std::max(y0, c.box[1]), x1 = std::min(x1, c.box[2]), y1 = std::min(y1, c.box[3]);
+                    // (Nothing of it can show: a pixel of it, as a pass must be of something.)
+                    if (!(x0 < x1) || !(y0 < y1)) x1 = (x0 = std::min(x0, static_cast<float>(width_now) - 1)) + 1, y1 = (y0 = std::min(y0, static_cast<float>(height_now) - 1)) + 1;
+                    l.area[0] = static_cast<uint32_t>(x0), l.area[1] = static_cast<uint32_t>(y0);
+                    l.area[2] = static_cast<uint32_t>(x1) - l.area[0], l.area[3] = static_cast<uint32_t>(y1) - l.area[1];
+                    layers.push_back(l);
                     targets_wanted = std::max<uint32_t>(targets_wanted, static_cast<uint32_t>(layers.size() + 1));
-                    steps.push_back({.what = Step::What::Target, .target = target()});
+                    toTarget();
                     steps.push_back({.what = Step::What::ClearColour});
                     break;
+                }
                 case K::EndLayer:
                     if (!layers.empty()) endLayer();
                     break;
@@ -807,28 +850,31 @@ struct GpuRenderer::Impl {
         int pipe = -1;
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkRect2D all{{0, 0}, {w, h}};
-        const auto begin = [&](uint32_t which) {
-            const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = into && which == 0 ? into->framebuffer : targets[which].framebuffer, .renderArea = all};
+        // What of the target is drawn in: no more is cleared, drawn or smoothed (a layer's is
+        // only where it can show).
+        VkClearRect everywhere{all, 0, 1};
+        const auto begin = [&](uint32_t which, const VkRect2D& area) {
+            const VkRenderPassBeginInfo ri{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = into && which == 0 ? into->framebuffer : targets[which].framebuffer, .renderArea = area};
             vkCmdBeginRenderPass(commands, &ri, VK_SUBPASS_CONTENTS_INLINE);
             const VkViewport vp{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
             vkCmdSetViewport(commands, 0, 1, &vp);
-            vkCmdSetScissor(commands, 0, 1, &all);
+            vkCmdSetScissor(commands, 0, 1, &area);
+            everywhere.rect = area;
             const VkDeviceSize zero = 0;
             vkCmdBindVertexBuffers(commands, 0, 1, &vertices.buffer, &zero);
             pipe = -1, set = VK_NULL_HANDLE;
         };
-        const VkClearRect everywhere{all, 0, 1};
         // Theirs is ours while we draw (what it showed is drawn over, all of it).
         VkImageMemoryBarrier theirs{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                     .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = family,
                                     .image = into ? into->image.image : VK_NULL_HANDLE, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         if (into) vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &theirs);
-        begin(0);
+        begin(0, all);
         for (const Step& s : steps) switch (s.what) {
                 case Step::What::Target:
                     vkCmdEndRenderPass(commands);
-                    begin(s.target);
+                    begin(s.target, VkRect2D{{static_cast<int32_t>(s.area[0]), static_cast<int32_t>(s.area[1])}, {s.area[2], s.area[3]}});
                     break;
                 case Step::What::ClearColour: {
                     const VkClearAttachment c{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0};
