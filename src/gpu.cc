@@ -888,8 +888,12 @@ struct GpuRenderer::Impl {
             t.fresh = false;
         }
 
-        int pipe = -1;
+        // What the device was last told, in this pass: it isn't told again what hasn't changed
+        // (most shapes that follow one another differ in little).
+        int pipe = -1, ref = -1, compare = -1, write = -1;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        Push told;
+        bool pushed = false;
         const VkRect2D all{{0, 0}, {w, h}};
         // What of the target is drawn in: no more is cleared, drawn or smoothed (a layer's is
         // only where it can show).
@@ -904,6 +908,7 @@ struct GpuRenderer::Impl {
             const VkDeviceSize zero = 0;
             vkCmdBindVertexBuffers(commands, 0, 1, &vertices.buffer, &zero);
             pipe = -1, set = VK_NULL_HANDLE;
+            ref = compare = write = -1, pushed = false;
         };
         // Theirs is ours while we draw (what it showed is drawn over, all of it).
         VkImageMemoryBarrier theirs{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -930,15 +935,18 @@ struct GpuRenderer::Impl {
                 }
                 case Step::What::Draw: {
                     if (pipe != s.pipe) vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[pipe = s.pipe]);
-                    vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.ref);
-                    vkCmdSetStencilCompareMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.compare);
-                    vkCmdSetStencilWriteMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, s.write);
+                    if (ref != s.ref) vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, static_cast<uint32_t>(ref = s.ref));
+                    if (compare != s.compare) vkCmdSetStencilCompareMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, static_cast<uint32_t>(compare = s.compare));
+                    if (write != s.write) vkCmdSetStencilWriteMask(commands, VK_STENCIL_FACE_FRONT_AND_BACK, static_cast<uint32_t>(write = s.write));
                     const VkImageView view = s.layer >= 0 ? targets[static_cast<size_t>(s.layer)].flat.view : s.picture >= 0 ? kept[static_cast<size_t>(s.picture)].image.view : ramp.view;
                     if (const VkDescriptorSet wanted = setFor(view); wanted != set)
                         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &(set = wanted), 0, nullptr);
                     Push push = s.push;
                     if (s.row >= 0) push.m0[3] = (static_cast<float>(s.row) + 0.5f) / static_cast<float>(rows);
-                    vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &push);
+                    if (!pushed || std::memcmp(&told, &push, sizeof(Push)) != 0) {
+                        vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push), &push);
+                        told = push, pushed = true;
+                    }
                     vkCmdDraw(commands, s.count, 1, s.first, 0);
                     break;
                 }
