@@ -288,6 +288,52 @@ TEST(Gpu, LayersAndClipsThatDontPair) {
     EXPECT_EQ(at(b.card, 90, 30)[1], 255) << "the layer was begun in the clip: it shows only there";
 }
 
+// Shapes that bulge nowhere inwards are coloured at once, the others counted first: what
+// comes of it is the same, see-through ones are no stronger where their triangles meet, and
+// a star that crosses itself isn't taken for one of the first.
+TEST(Gpu, PlainShapesAndTheOthersLookTheSame) {
+    NEEDS_VULKAN();
+    const Color half{1, 0, 0, 0.5f};
+    const Both b = both(240, 160, [&](Painter& p) {
+        p.fillRect(0, 0, 240, 160, Color{1, 1, 1, 1});
+        p.fill(Path().circle(40, 40, 30), half);                     // plain
+        p.fill(Path().roundedRect(80, 10, 70, 60, 14), half);        // plain
+        p.fill(Path().moveTo(170, 10).lineTo(230, 10).lineTo(230, 70).lineTo(200, 40).lineTo(170, 70).close(), half);   // a notch: not plain
+        // A five-pointed star drawn in one stroke: every corner turns one way, yet it crosses
+        // itself. By even-odd its middle is a hole.
+        Path star;
+        for (int i = 0; i < 5; ++i) {
+            const float a = static_cast<float>(i) * 4.0f * 3.14159265f / 5.0f - 1.5707963f;
+            const float x = 60 + 45 * std::cos(a), y = 115 + 45 * std::sin(a);
+            i ? star.lineTo(x, y) : star.moveTo(x, y);
+        }
+        p.fill(star.close(), blue, true);
+        p.save();
+        p.clip(Path().circle(170, 115, 35));
+        p.fillRect(120, 80, 100, 70, Brush::linear(120, 0, 220, 0, {{0, red}, {1, blue}}));   // plain, in a clip
+        p.restore();
+        p.fillRect(-50, 150, 400, 40, green);                        // partly outside
+        p.fillRect(300, 300, 10, 10, green);                         // all outside
+    });
+    ASSERT_TRUE(b.drawn) << b.problem;
+    save(b.card, "plain-shapes");
+    EXPECT_NEAR(at(b.card, 40, 40)[1], 128, 2) << "half red on white, once";
+    EXPECT_NEAR(at(b.card, 30, 50)[1], 128, 2);
+    EXPECT_NEAR(at(b.card, 115, 40)[1], 128, 2);
+    EXPECT_NEAR(at(b.card, 180, 30)[1], 128, 2);
+    EXPECT_EQ(at(b.card, 200, 60)[1], 255) << "the notch is not filled";
+    EXPECT_EQ(at(b.card, 60, 115)[0], 255) << "the star's middle is a hole";
+    EXPECT_EQ(at(b.card, 60, 82)[0], 0) << "and its points are blue";
+    EXPECT_EQ(at(b.card, 125, 85)[1], 255) << "outside the clip";
+    EXPECT_EQ(at(b.card, 120, 155)[1], 255);
+    EXPECT_EQ(at(b.card, 120, 155)[0], 0);
+    // (Many edges in a small picture: they are smoothed a little differently, as they were
+    // when every shape was counted first; the numbers are the same as then.)
+    const Likeness l = compare(b.cpu, b.card);
+    EXPECT_LT(l.far, 0.004);
+    EXPECT_LT(l.mean, 1.0);
+}
+
 TEST(Gpu, GradientsAlongALineAndRoundAPoint) {
     NEEDS_VULKAN();
     const Both b = both(200, 100, [](Painter& p) {

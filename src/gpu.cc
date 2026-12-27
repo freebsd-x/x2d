@@ -554,6 +554,47 @@ struct GpuRenderer::Impl {
         add(even_odd ? kFanEvenOdd : kFan, first, 0, 0, even_odd ? 1 : kCount);
         return true;
     }
+    // One outline that bulges nowhere inwards and doesn't cross itself (a rectangle, a circle,
+    // a rounded panel): its fan of triangles covers it once and nothing else, so it needs no
+    // counting first. All its corners turn one way, and so do all the fan's triangles.
+    static bool plainShape(const raster::Contours& contours) {
+        if (contours.size() != 1 || contours[0].size() < 3) return false;
+        const auto& c = contours[0];
+        const size_t n = c.size();
+        const auto cross = [](raster::Point o, raster::Point a, raster::Point b) {
+            return (static_cast<double>(a.x) - o.x) * (static_cast<double>(b.y) - o.y) - (static_cast<double>(a.y) - o.y) * (static_cast<double>(b.x) - o.x);
+        };
+        int way = 0;
+        const auto same = [&](double v) {
+            if (!std::isfinite(v)) return false;
+            if (v == 0) return true;
+            const int now = v > 0 ? 1 : -1;
+            if (way == 0) way = now;
+            return way == now;
+        };
+        for (size_t i = 0; i < n; ++i)
+            if (!same(cross(c[i], c[(i + 1) % n], c[(i + 2) % n]))) return false;
+        for (size_t i = 1; i + 1 < n; ++i)
+            if (!same(cross(c[0], c[i], c[i + 1]))) return false;
+        return way != 0;
+    }
+    // Such a shape, coloured at once where the clip lets it. False: nothing of it is in the
+    // picture.
+    Step* plain(const raster::Contours& contours) {
+        const auto& c = contours[0];
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+        for (const raster::Point p : c) x0 = std::min(x0, p.x), y0 = std::min(y0, p.y), x1 = std::max(x1, p.x), y1 = std::max(y1, p.y);
+        if (!(x0 < static_cast<float>(width_now)) || !(y0 < static_cast<float>(height_now)) || !(x1 > 0) || !(y1 > 0)) return nullptr;
+        const uint32_t first = vertex();
+        for (size_t i = 1; i + 1 < c.size(); ++i) point(c[0].x, c[0].y), point(c[i].x, c[i].y), point(c[i + 1].x, c[i + 1].y);
+        return &add(kPlain, first, kClipBit, kClipBit, 0);
+    }
+    // What a fill or a pattern is coloured through: at once, or counted and then covered.
+    Step* shape(const Drawing::Op& op) {
+        if (plainShape(op.contours)) return plain(op.contours);
+        float box[4];
+        return count(op.contours, op.even_odd, box) ? &cover(box) : nullptr;
+    }
     // A rectangle over what was counted: coloured where the count says inside (and the clip
     // does), the count put back to nothing.
     Step& cover(const float box[4]) {
@@ -643,9 +684,9 @@ struct GpuRenderer::Impl {
             using K = Drawing::Op::Kind;
             switch (op.kind) {
                 case K::Fill: {
-                    float box[4];
-                    if (!count(op.contours, op.even_odd, box)) break;
-                    Step& s = cover(box);
+                    Step* drawn = shape(op);
+                    if (!drawn) break;
+                    Step& s = *drawn;
                     s.push.opacity = op.paint.opacity;
                     const raster::GradientPaint* g = op.paint.gradient.get();
                     const auto back = g ? g->to_canvas.inverse() : std::nullopt;
@@ -668,9 +709,9 @@ struct GpuRenderer::Impl {
                 }
                 case K::Pattern: {
                     const auto back = op.matrix.inverse();
-                    float box[4];
-                    if (!fits(op.picture.get()) || !back || !count(op.contours, op.even_odd, box)) break;
-                    Step& s = cover(box);
+                    Step* drawn = fits(op.picture.get()) && back ? shape(op) : nullptr;
+                    if (!drawn) break;
+                    Step& s = *drawn;
                     from(s.push, *back);
                     s.push.kind = kSideBySide;
                     s.push.g[0] = 1.0f / static_cast<float>(op.picture->width), s.push.g[1] = 1.0f / static_cast<float>(op.picture->height);
