@@ -20,18 +20,23 @@ using fbx::raster::Raster;
 
 namespace {
 
+// What of the scene is drawn (--parts): to see what each costs.
+enum Part : unsigned { kBackground = 1, kCircles = 2, kCurves = 4, kPanel = 8, kAll = 15 };
+unsigned parts = kAll;
+
 // A board of a game, at moment `t`: a background, things that move, lines, words.
 void scene(Painter& p, float w, float h, float t) {
-    p.fillRect(0, 0, w, h, Brush::linear(0, 0, 0, h, {{0, Color{0.08f, 0.09f, 0.16f, 1}}, {1, Color{0.22f, 0.16f, 0.30f, 1}}}));
+    if (parts & kBackground) p.fillRect(0, 0, w, h, Brush::linear(0, 0, 0, h, {{0, Color{0.08f, 0.09f, 0.16f, 1}}, {1, Color{0.22f, 0.16f, 0.30f, 1}}}));
     for (int i = 0; i < 300; ++i) {
         const float a = t * (0.4f + static_cast<float>(i % 7) * 0.1f) + static_cast<float>(i);
         const float x = w * (0.5f + 0.45f * std::cos(a * 0.7f + static_cast<float>(i) * 0.37f));
         const float y = h * (0.5f + 0.45f * std::sin(a * 0.9f + static_cast<float>(i) * 0.53f));
         const float r = 10 + static_cast<float>(i % 40);
-        p.fill(Path().circle(x, y, r), Color{static_cast<float>(i % 7) / 7, static_cast<float>(i % 5) / 5, static_cast<float>(i % 3) / 3, 0.8f});
-        if (i % 3 == 0)
+        if (parts & kCircles) p.fill(Path().circle(x, y, r), Color{static_cast<float>(i % 7) / 7, static_cast<float>(i % 5) / 5, static_cast<float>(i % 3) / 3, 0.8f});
+        if ((parts & kCurves) && i % 3 == 0)
             p.stroke(Path().moveTo(x, y).cubicTo(x + 80, y - 40, x + 40, y + 90, x + 120, y + 30), Color{1, 1, 1, 0.9f}, {.width = 3, .cap = Cap::Round});
     }
+    if (!(parts & kPanel)) return;
     p.save();
     p.clip(Path().roundedRect(w * 0.25f, h * 0.35f, w * 0.5f, h * 0.3f, 24));
     p.beginLayer(0.85f);
@@ -70,7 +75,13 @@ int main(int argc, char** argv) {
         else if (a == "--samples") samples = std::atoi(next), ++i;
         else if (a == "--out") out_path = next, ++i;
         else if (a == "--software") software = true;
-        else return std::fprintf(stderr, "usage: x2d_bench [--size WxH] [--frames N] [--software] [--samples 8] [--out FILE.ppm]\n"), 2;
+        else if (a == "--parts" && *next) {
+            parts = 0, ++i;
+            for (const std::string list = std::string(next) + ","; const auto& [name, bit] : std::initializer_list<std::pair<const char*, unsigned>>{{"background,", kBackground}, {"circles,", kCircles}, {"curves,", kCurves}, {"panel,", kPanel}})
+                for (size_t at = list.find(name); at != std::string::npos; at = std::string::npos)
+                    if (at == 0 || list[at - 1] == ',') parts |= bit;
+            if (!parts) return std::fprintf(stderr, "x2d_bench: --parts takes background, circles, curves, panel (with commas between)\n"), 2;
+        } else return std::fprintf(stderr, "usage: x2d_bench [--size WxH] [--frames N] [--software] [--samples 8] [--parts background,circles,curves,panel] [--out FILE.ppm]\n"), 2;
     }
     if (!w || !h || w > 8192 || h > 8192) return std::fprintf(stderr, "x2d_bench: a size from 1x1 to 8192x8192\n"), 2;
     using Clock = std::chrono::steady_clock;
@@ -97,7 +108,8 @@ int main(int argc, char** argv) {
         return t;
     };
 
-    std::printf("x2d_bench: %ux%u, %d frames\n", w, h, frames);
+    std::printf("x2d_bench: %ux%u, %d frames%s%s%s%s%s\n", w, h, frames, parts == kAll ? "" : "; only:", parts != kAll && (parts & kBackground) ? " background" : "",
+                parts != kAll && (parts & kCircles) ? " circles" : "", parts != kAll && (parts & kCurves) ? " curves" : "", parts != kAll && (parts & kPanel) ? " panel" : "");
     Raster by_cpu, by_card;
     CpuRenderer cpu;
     say("the processor (our rasteriser)", run([&](const Drawing& d) { return cpu.draw(d, by_cpu); }));
