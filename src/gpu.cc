@@ -138,6 +138,7 @@ struct GpuRenderer::Impl {
     bool can_share = false;
     std::array<uint8_t, 16> device_uuid{}, driver_uuid{};
     uint64_t sized = 0;   // one more each time the targets are made anew
+    bool sending = false; // the device has a drawing that nobody has waited for yet
 
     uint32_t width = 0, height = 0;
     Image stencil;
@@ -466,9 +467,8 @@ struct GpuRenderer::Impl {
         check(vkCreateFramebuffer(device, &fi, nullptr, &t.framebuffer), "Making somewhere to draw");
         t.sized = sized;
     }
-    // What one draw made for itself.
+    // What one draw made for itself on the device.
     void dropSent() noexcept {
-        held.clear();
         drop(ramp);
         sets.clear();
     }
@@ -478,9 +478,10 @@ struct GpuRenderer::Impl {
     }
     // Pictures nobody holds any more go; and, past kKeptBytes, those shown longest ago
     // that the last draw didn't show.
+    // (Not one that the device is showing at this moment.)
     void tidyKept() noexcept {
         std::erase_if(kept, [&](Kept& k) {
-            if (!k.from.expired()) return false;
+            if (!k.from.expired() || (sending && k.used == draws)) return false;
             drop(k.image);
             return true;
         });
@@ -818,15 +819,31 @@ struct GpuRenderer::Impl {
         move(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
+    // Until the device has done what it was sent last.
+    void settle() {
+        if (!sending) return;
+        const auto from = std::chrono::steady_clock::now();
+        check(vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ull), "Waiting for the drawing");
+        waited_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
+        sending = false;
+        dropSent();
+    }
+
     // Into `into` if there is one, as it is (premultiplied); or to be read back from `back`.
-    void render(const Drawing& d, Theirs* into) {
+    // It's sent when this returns; settle() waits until it's drawn.
+    void render(const Drawing& d, Theirs* into, const std::function<void()>& before = {}) {
         const uint32_t w = d.width(), h = d.height();
         if (into && (into->w != w || into->h != h)) throw Failure{"The drawing is of another size than the picture it's for"};
         if (!w || !h) throw Failure{"A drawing of no size"};
         if (w > limits.maxImageDimension2D || h > limits.maxImageDimension2D) throw Failure{"The drawing is larger than the graphics device draws"};
-        dropSent();
+        // The drawing before may still be on the device: what's its own there (its commands,
+        // its points, the pictures it shows) stays as it is until settle(). plan() only works
+        // in this program's memory, so most of the work is done by then.
+        tidyKept();
         ++draws;
+        held.clear();
         plan(d);
+        settle();
         size(w, h);
 
         // The gradients' colours, a row each; and the pictures, premultiplied (so that what's
@@ -972,18 +989,26 @@ struct GpuRenderer::Impl {
         check(vkEndCommandBuffer(commands), "Ending the drawing");
         check(vkResetFences(device, 1, &fence), "Getting ready");
         const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
-        const auto sent = std::chrono::steady_clock::now();
+        if (before) before();
         check(vkQueueSubmit(queue, 1, &si, fence), "Sending the drawing");
-        check(vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ull), "Waiting for the drawing");
-        waited_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sent).count();
+        sending = true;
         for (Kept& k : kept)
             if (k.fresh) k.fresh = false, ++pictures_sent;
+        held.clear();   // (their pixels are in `staging`)
+    }
+    // After a failure: whatever was half done, nothing of it is used again.
+    void giveUp() noexcept {
+        vkDeviceWaitIdle(device);
+        sending = false;
+        held.clear();
         dropSent();
-        tidyKept();
+        dropKept();
     }
 
     void draw(const Drawing& d, raster::Raster& out) {
         render(d, nullptr);
+        settle();
+        tidyKept();
         const uint32_t w = d.width(), h = d.height();
 
         // Straight again, as a Raster is.
@@ -1062,10 +1087,7 @@ bool GpuRenderer::draw(const Drawing& drawing, raster::Raster& out) {
     } catch (const std::bad_alloc&) {
         impl_->problem = "Out of memory";
     }
-    // Whatever was half done: nothing of it is used again.
-    vkDeviceWaitIdle(impl_->device);
-    impl_->dropSent();
-    impl_->dropKept();
+    impl_->giveUp();
     return false;
 }
 
@@ -1086,10 +1108,25 @@ std::shared_ptr<GpuRenderer::Surface> GpuRenderer::open(const SharedMemory& memo
     return nullptr;
 }
 
-bool GpuRenderer::draw(const Drawing& drawing, Surface& surface) {
+bool GpuRenderer::draw(const Drawing& drawing, Surface& surface) { return start(drawing, surface) && finish(); }
+
+bool GpuRenderer::finish() {
+    try {
+        impl_->settle();
+        impl_->tidyKept();
+        impl_->problem.clear();
+        return true;
+    } catch (const Failure& f) {
+        impl_->problem = f.what;
+    }
+    impl_->giveUp();
+    return false;
+}
+
+bool GpuRenderer::start(const Drawing& drawing, Surface& surface, const std::function<void()>& before) {
     try {
         if (!surface.isOf(impl_.get())) throw Failure{"That surface is another renderer's"};
-        impl_->render(drawing, &surface.theirs);
+        impl_->render(drawing, &surface.theirs, before);
         impl_->problem.clear();
         return true;
     } catch (const Failure& f) {
@@ -1097,9 +1134,7 @@ bool GpuRenderer::draw(const Drawing& drawing, Surface& surface) {
     } catch (const std::bad_alloc&) {
         impl_->problem = "Out of memory";
     }
-    vkDeviceWaitIdle(impl_->device);
-    impl_->dropSent();
-    impl_->dropKept();
+    impl_->giveUp();
     return false;
 }
 

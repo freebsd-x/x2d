@@ -619,6 +619,77 @@ TEST(Gpu, DrawsInTheWindowsOwnPicture) {
     EXPECT_EQ(same(first), "");
 }
 
+// The next drawing got ready while the one before is still being drawn: both come out as
+// they would one at a time, whatever is let go of or changes size between.
+TEST(Gpu, DrawsOneWhileTheNextIsMadeReady) {
+    NEEDS_VULKAN();
+    Window windows[2] = {{160, 120, gpu()->deviceName()}, {160, 120, gpu()->deviceName()}};
+    std::shared_ptr<GpuRenderer::Surface> surfaces[2];
+    for (int i = 0; i < 2; ++i) {
+        if (!windows[i].why.empty()) GTEST_SKIP() << windows[i].why;
+        surfaces[i] = gpu()->open(windows[i].shared);
+        ASSERT_NE(surfaces[i], nullptr) << gpu()->problem();
+        windows[i].shared.fd = -1;
+    }
+    EXPECT_TRUE(gpu()->finish()) << "nothing sent: nothing to wait for";
+    // Each with a picture, a gradient and a layer of its own, which nobody holds afterwards.
+    const auto frame = [](int n) {
+        auto d = std::make_unique<Drawing>(160, 120);
+        auto picture = std::make_shared<Raster>();
+        picture->width = picture->height = 8;
+        for (int i = 0; i < 64; ++i) picture->rgba.insert(picture->rgba.end(), {static_cast<uint8_t>(n * 40), static_cast<uint8_t>(255 - n * 40), 90, 255});
+        Painter p(*d);
+        p.fillRect(0, 0, 160, 120, Brush::linear(0, 0, 160, 0, {{0, blue}, {1, Color{static_cast<float>(n) / 6, 1, 0, 1}}}));
+        p.beginLayer(0.5f);
+        p.fill(Path().circle(20 + static_cast<float>(n) * 20, 60, 15), red);
+        p.endLayer();
+        p.drawImage(picture, static_cast<float>(n) * 20, 90, 24, 24);
+        return d;
+    };
+    std::vector<Raster> alone(6);
+    for (int n = 0; n < 6; ++n) ASSERT_TRUE(gpu()->draw(*frame(n), alone[static_cast<size_t>(n)])) << gpu()->problem();
+    const auto right = [&](int n) {
+        const Raster seen = windows[n % 2].read();
+        const Raster& want = alone[static_cast<size_t>(n)];
+        size_t off = 0;
+        for (size_t i = 0; i < want.rgba.size(); ++i) off += std::abs(int(seen.rgba[i]) - int(want.rgba[i])) > 2;
+        return off;   // (all of it is opaque: premultiplied is the same)
+    };
+    for (int n = 0; n < 6; ++n) {
+        ASSERT_TRUE(gpu()->start(*frame(n), *surfaces[n % 2])) << gpu()->problem();
+        if (n) EXPECT_EQ(right(n - 1), 0u) << "drawing " << n - 1 << " while " << n << " is under way";
+    }
+    ASSERT_TRUE(gpu()->finish()) << gpu()->problem();
+    EXPECT_EQ(right(5), 0u);
+    // Asked just before it's sent: what the surface showed is there until then.
+    int asked = 0;
+    ASSERT_TRUE(gpu()->start(*frame(1), *surfaces[1], [&] {
+        ++asked;
+        EXPECT_EQ(right(5), 0u);
+    })) << gpu()->problem();
+    ASSERT_TRUE(gpu()->finish());
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(right(1), 0u);
+    // One under way, and then one of another size, read back.
+    ASSERT_TRUE(gpu()->start(*frame(4), *surfaces[0]));
+    Raster other;
+    Drawing small(50, 40);
+    {
+        Painter p(small);
+        p.fillRect(0, 0, 50, 40, green);
+    }
+    ASSERT_TRUE(gpu()->draw(small, other)) << gpu()->problem();
+    EXPECT_EQ(at(other, 25, 20)[1], 255);
+    EXPECT_EQ(right(4), 0u);
+    // One that can't be drawn, while one is under way; and then on.
+    ASSERT_TRUE(gpu()->start(*frame(3), *surfaces[1]));
+    EXPECT_FALSE(gpu()->start(small, *surfaces[0])) << "a drawing of another size";
+    ASSERT_TRUE(gpu()->start(*frame(2), *surfaces[0])) << gpu()->problem();
+    surfaces[1].reset();   // (the other's goes while this one is under way)
+    ASSERT_TRUE(gpu()->finish()) << gpu()->problem();
+    EXPECT_EQ(right(2), 0u);
+}
+
 // Held as a renderer, whichever it is, they show the same drawing; and the best there is
 // here is one that draws.
 TEST(Gpu, IsARendererAsTheProcessorsIs) {

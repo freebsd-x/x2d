@@ -147,6 +147,25 @@ int main(int argc, char** argv) {
                 std::printf("the shared picture is %s what was read back (%zu values differ)\n", off ? "NOT" : "the same as", off);
                 if (off) result = 1;
             }
+            // And as a canvas does that moves: two pictures by turns, one drawn in while the
+            // next frame is made.
+            bench::Window second(w, h, gpu.deviceName());
+            const auto turn = second.why.empty() ? gpu.open(second.shared) : nullptr;
+            if (turn) {
+                second.shared.fd = -1;
+                int n = 0;
+                Timing both = run([&](const Drawing& d) { return gpu.start(d, ++n % 2 ? *turn : *surface); }, &gpu);
+                both.ok = gpu.finish() && both.ok;
+                if (!both.ok) std::printf("the card, two pictures by turns: FAILED: %s\n", gpu.problem().c_str()), result = 1;
+                say("the card, two pictures by turns", both);
+                const Raster last = (n % 2 ? second : window).read();
+                size_t off = 0;
+                for (size_t i = 0; i < last.rgba.size() && i < by_card.rgba.size(); i += 4) {
+                    const int a = by_card.rgba[i + 3];
+                    for (int c = 0; c < 4; ++c) off += std::abs((c == 3 ? a : (by_card.rgba[i + c] * a + 127) / 255) - last.rgba[i + c]) > 2;
+                }
+                if (off) std::printf("its last picture is NOT what was read back (%zu values differ)\n", off), result = 1;
+            }
         } else {
             std::printf("the card, into a shared picture: FAILED to open: %s\n", gpu.problem().c_str()), result = 1;
         }

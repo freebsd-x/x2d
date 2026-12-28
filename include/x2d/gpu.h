@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -61,6 +62,15 @@ public:
     // The drawing, of the surface's size, in it: on nothing, its colours times their alpha
     // (premultiplied). The call returns when it is drawn. False: it couldn't.
     bool draw(const Drawing& drawing, Surface& surface);
+    // The same, but it returns as soon as the device has the drawing: the next one can be
+    // recorded, and got ready, while it draws. One at a time: a start() or a draw() waits by
+    // itself for the one before. Nobody may look at the surface before finish(), or before
+    // another start() has returned. False: it couldn't, nor did the one before if that was
+    // still being drawn. `before` is called when all is ready, just before the device gets it:
+    // for whoever must first wait until nobody reads the surface any more.
+    bool start(const Drawing& drawing, Surface& surface, const std::function<void()>& before = {});
+    // Waits until what start() sent is drawn (at once if nothing is). False: it couldn't.
+    bool finish();
     [[nodiscard]] const std::string& problem() const noexcept override;
     [[nodiscard]] const std::string& deviceName() const noexcept;
     [[nodiscard]] bool onCpu() const noexcept override;
