@@ -1,7 +1,7 @@
 // How long a full-window canvas takes: by the processor, by the graphics card read back, and
 // by the card straight into a picture shared with a window (as CanvasWidget does on a card).
 //
-//   x2d_bench [--size 1920x1080] [--frames 120] [--software] [--samples 8] [--out FILE.ppm]
+//   x2d_bench [--size 1920x1080] [--frames 120] [--cpu-frames N] [--software] [--samples 8] [--out FILE.ppm]
 //
 // It needs no desktop. Each frame is a different drawing (things move), recorded anew.
 #include <chrono>
@@ -64,7 +64,7 @@ void say(const char* what, const Timing& t) {
 
 int main(int argc, char** argv) {
     uint32_t w = 1920, h = 1080;
-    int frames = 120, samples = 4;
+    int frames = 120, samples = 4, cpu_frames = 0;
     bool software = false;
     std::string out_path;
     for (int i = 1; i < argc; ++i) {
@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
         const char* next = i + 1 < argc ? argv[i + 1] : "";
         if (a == "--size" && std::sscanf(next, "%ux%u", &w, &h) == 2) ++i;
         else if (a == "--frames") frames = std::max(1, std::atoi(next)), ++i;
+        else if (a == "--cpu-frames") cpu_frames = std::max(1, std::atoi(next)), ++i;   // (a long run on the card needn't wait as long for the processor)
         else if (a == "--samples") samples = std::atoi(next), ++i;
         else if (a == "--out") out_path = next, ++i;
         else if (a == "--software") software = true;
@@ -86,25 +87,26 @@ int main(int argc, char** argv) {
     if (!w || !h || w > 8192 || h > 8192) return std::fprintf(stderr, "x2d_bench: a size from 1x1 to 8192x8192\n"), 2;
     using Clock = std::chrono::steady_clock;
     const auto ms = [](Clock::duration t) { return std::chrono::duration<double, std::milli>(t).count(); };
+    int count = 0;   // how many frames a run draws
     const auto run = [&](const auto& draw, const GpuRenderer* device = nullptr) {
         Timing t;
         double waited_before = 0;
         Drawing d(w, h);
         Clock::duration record{}, drawing{};
-        for (int f = -1; f < frames; ++f) {   // (the first isn't counted: it makes its pictures)
+        for (int f = -1; f < count; ++f) {   // (the first isn't counted: it makes its pictures)
             const auto t0 = Clock::now();
             d.clear();
             {
                 Painter p(d);
-                scene(p, static_cast<float>(w), static_cast<float>(h), static_cast<float>(f) / 60.0f);
+                scene(p, static_cast<float>(w), static_cast<float>(h), static_cast<float>(f < 0 ? f : f + frames - count) / 60.0f);   // (every run ends on the same frame, to compare)
             }
             const auto t1 = Clock::now();
             if (f == 0 && device) waited_before = device->waitedMs();
             if (!draw(d)) return t;
             if (f >= 0) record += t1 - t0, drawing += Clock::now() - t1;
         }
-        t.record = ms(record) / frames, t.draw = ms(drawing) / frames, t.ok = true;
-        if (device) t.waited = (device->waitedMs() - waited_before) / frames;
+        t.record = ms(record) / count, t.draw = ms(drawing) / count, t.ok = true;
+        if (device) t.waited = (device->waitedMs() - waited_before) / count;
         return t;
     };
 
@@ -112,6 +114,7 @@ int main(int argc, char** argv) {
                 parts != kAll && (parts & kCircles) ? " circles" : "", parts != kAll && (parts & kCurves) ? " curves" : "", parts != kAll && (parts & kPanel) ? " panel" : "");
     Raster by_cpu, by_card;
     CpuRenderer cpu;
+    count = cpu_frames > 0 ? cpu_frames : frames;
     say("the processor (our rasteriser)", run([&](const Drawing& d) { return cpu.draw(d, by_cpu); }));
 
     int result = 0;
@@ -120,6 +123,7 @@ int main(int argc, char** argv) {
         if (!made) return std::printf("no graphics device: %s\n", made.error().c_str()), 1;
         GpuRenderer& gpu = **made;
         std::printf("device: %s%s, %d samples a pixel\n", gpu.deviceName().c_str(), gpu.onCpu() ? " (the processor: no card is used)" : "", gpu.samples());
+        count = frames;
         const Timing back = run([&](const Drawing& d) { return gpu.draw(d, by_card); }, &gpu);
         if (!back.ok) std::printf("the card, read back: FAILED: %s\n", gpu.problem().c_str()), result = 1;
         say("the card, read back", back);
