@@ -145,6 +145,9 @@ return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [&](XBusClien
   steps where the processor works out exactly how much of a pixel is covered.
 - Every redraw draws all of it: `redraw(x, y, w, h)` saves nothing here.
 - Pictures and lines of text are kept on the card between frames.
+- Heavy frames that follow one another (more than 11 ms each) are made while the card
+  still draws the one before, and shown a frame later: what follows the pointer is then a
+  sixtieth of a second behind it. Light frames are shown at once.
 
 Without the toolkit the same is two classes. A `Drawing` (`x2d/drawing.h`) keeps what a
 painter did; a `GpuRenderer` (`x2d/gpu.h`) makes it into pixels:
@@ -183,10 +186,13 @@ if (!r->draw(d, out)) show(r->problem());
   where there isn't. It never picks Vulkan worked out by the processor: our own drawing
   is as fast, and exact.
 - `GpuRenderer::open` takes a picture of somebody else's on the same card (a window's)
-  and `draw(drawing, surface)` fills it with no copy. `CanvasWidget` does this for you.
+  and `draw(drawing, surface)` fills it with no copy. `start(drawing, surface)` returns
+  while the card still draws, so that the next frame can be made meanwhile; it, or
+  `finish()`, waits for the one before. `CanvasWidget` does this for you.
 
 `x2d_bench` tells how long a full-window canvas takes on a machine, with no desktop
-running: by the processor, by the card read back, and by the card into a shared picture.
+running: by the processor, by the card read back, by the card into a shared picture, and
+into two such by turns.
 `x2d_bench --size 1920x1080 --frames 120`; `--software` for Vulkan on the processor.
 
 ## Without the toolkit
